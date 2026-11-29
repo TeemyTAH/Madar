@@ -110,7 +110,7 @@ class MadarSchemaTests(unittest.TestCase):
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchone()[0]
         triggers = self.db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0]
-        self.assertEqual(tables, 17)
+        self.assertEqual(tables, 20)
         self.assertEqual(triggers, 29)
 
     def test_multi_page_answer_and_rubric_evaluation(self):

@@ -9,12 +9,30 @@ from backend.app.schemas.answers import AnswerRegionCreate
 router = APIRouter(prefix="/answers", tags=["Answers"])
 
 
+def _ensure_teacher_owns_answer(manager, answer_id: int, request: Request) -> None:
+    actor = getattr(request.state, "current_user", None)
+    if not actor or actor.get("RoleName") != "Teacher":
+        return
+    with manager.connection() as conn:
+        row = conn.execute(
+            """SELECT E.CreatedByUserId FROM QuestionAnswers QA
+               JOIN AnswerSheets S ON S.AnswerSheetId=QA.AnswerSheetId
+               JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+               JOIN Exams E ON E.ExamId=ES.ExamId
+               WHERE QA.AnswerId=?""",
+            (answer_id,),
+        ).fetchone()
+    if row is not None and row["CreatedByUserId"] is not None and int(row["CreatedByUserId"]) != int(actor["UserId"]):
+        raise HTTPException(status_code=403, detail="لا يمكنك تعديل مناطق إجابة تابعة لمعلم آخر.")
+
+
 @router.post("/{answer_id}/regions", status_code=201)
 def create_answer_region(answer_id: int, payload: AnswerRegionCreate, request: Request):
     """Link one answer to a full page or normalized rectangular page region."""
     manager = getattr(request.app.state, "db_manager", None)
     if manager is None:
         raise HTTPException(status_code=503, detail="Database manager is not initialized")
+    _ensure_teacher_owns_answer(manager, answer_id, request)
 
     coords = (payload.region_x, payload.region_y, payload.region_width, payload.region_height)
     if not all(value is None for value in coords) and any(value is None for value in coords):
@@ -73,6 +91,7 @@ def list_answer_regions(answer_id: int, request: Request):
     manager = getattr(request.app.state, "db_manager", None)
     if manager is None:
         raise HTTPException(status_code=503, detail="Database manager is not initialized")
+    _ensure_teacher_owns_answer(manager, answer_id, request)
     with manager.connection() as conn:
         exists = conn.execute("SELECT 1 FROM QuestionAnswers WHERE AnswerId=?", (answer_id,)).fetchone()
         if exists is None:
@@ -93,3 +112,20 @@ def list_answer_regions(answer_id: int, request: Request):
         "regions": [dict(row) for row in rows],
         "count": len(rows),
     }
+
+
+@router.delete("/{answer_id}/regions/{segment_id}")
+def delete_answer_region(answer_id: int, segment_id: int, request: Request):
+    manager = getattr(request.app.state, "db_manager", None)
+    if manager is None:
+        raise HTTPException(status_code=503, detail="Database manager is not initialized")
+    _ensure_teacher_owns_answer(manager, answer_id, request)
+    with manager.connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM QuestionAnswerPages WHERE AnswerId=? AND AnswerPageSegmentId=?",
+            (answer_id, segment_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Answer region not found")
+    return {"deleted": True, "answer_id": answer_id, "segment_id": segment_id}
+

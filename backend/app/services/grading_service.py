@@ -396,6 +396,326 @@ class GradingService:
             self.runs.fail_if_running(semantic_run, semantic_started, exc)
             raise
 
+    @staticmethod
+    def _match_extracted_choice(text: str, choices: list[Any]) -> int | None:
+        from backend.app.services.document_parser import _detect_true_false, _match_choice_index
+
+        if not text or not choices:
+            return None
+        formatted = [
+            {
+                "choice_id": int(c["ChoiceId"]),
+                "choice_label": str(c["ChoiceLabel"]),
+                "choice_text": str(c["ChoiceText"]),
+            }
+            for c in choices
+        ]
+        idx = _match_choice_index(text, formatted)
+        if idx is not None:
+            return formatted[idx]["choice_id"]
+        tf_val = _detect_true_false(text)
+        if tf_val is not None and len(formatted) == 2:
+            for item in formatted:
+                choice_tf = _detect_true_false(item["choice_text"])
+                if choice_tf is tf_val:
+                    return item["choice_id"]
+        return None
+
+    def _populate_answers_from_pages(
+        self,
+        answer_sheet_id: int,
+        htr_service: Any | None,
+        *,
+        force_ocr: bool = False,
+    ) -> dict[str, Any]:
+        """Run HTR on linked regions or full uploaded pages and map answers to exam questions."""
+        from backend.app.services.document_parser import split_numbered_blocks
+
+        if htr_service is None:
+            return {"pages_scanned": 0, "ocr_text": "", "ocr_errors": []}
+
+        with self.manager.connection() as conn:
+            pages = conn.execute(
+                "SELECT PageId, PageNumber FROM AnswerPages WHERE AnswerSheetId=? ORDER BY PageNumber, PageId",
+                (answer_sheet_id,),
+            ).fetchall()
+            answers = conn.execute(
+                """SELECT QA.AnswerId, QA.QuestionId, QA.SelectedChoiceId, QA.ExtractedText, QA.EditedText,
+                          QA.IsEmptyAnswer, QA.IsApproved, Q.QuestionNumber, Q.QuestionType
+                   FROM QuestionAnswers QA
+                   JOIN Questions Q ON Q.QuestionId=QA.QuestionId
+                   WHERE QA.AnswerSheetId=?
+                   ORDER BY Q.QuestionNumber""",
+                (answer_sheet_id,),
+            ).fetchall()
+            region_counts = {
+                int(row["AnswerId"]): int(row["Cnt"])
+                for row in conn.execute(
+                    """SELECT AnswerId, COUNT(*) AS Cnt FROM QuestionAnswerPages
+                       WHERE AnswerId IN (SELECT AnswerId FROM QuestionAnswers WHERE AnswerSheetId=?)
+                       GROUP BY AnswerId""",
+                    (answer_sheet_id,),
+                ).fetchall()
+            }
+
+        if not pages or not answers:
+            return {"pages_scanned": 0, "ocr_text": "", "ocr_errors": []}
+
+        ocr_errors: list[str] = []
+        unmapped_needing_ocr: list[Any] = []
+
+        # Step 1: Answers that already have explicit manual regions -> use recognize_answer
+        for ans in answers:
+            if int(ans["IsApproved"]):
+                continue
+            ans_id = int(ans["AnswerId"])
+            has_response = (
+                ans["SelectedChoiceId"] is not None
+                or (ans["EditedText"] is not None and str(ans["EditedText"]).strip() != "")
+                or (ans["ExtractedText"] is not None and str(ans["ExtractedText"]).strip() != "")
+                or int(ans["IsEmptyAnswer"]) == 1
+            )
+            if region_counts.get(ans_id, 0) > 0:
+                if force_ocr or not has_response:
+                    try:
+                        res = htr_service.recognize_answer(ans_id)
+                        if ans["QuestionType"] in {"MULTIPLE_CHOICE", "TRUE_FALSE"} and res.get("text"):
+                            self._apply_extracted_choice(ans_id, int(ans["QuestionId"]), str(res["text"]))
+                    except Exception as exc:
+                        ocr_errors.append(f"س{ans['QuestionNumber']}: {exc}")
+            elif force_ocr or not has_response:
+                unmapped_needing_ocr.append(ans)
+
+        if not unmapped_needing_ocr:
+            return {"pages_scanned": 0, "ocr_text": "", "ocr_errors": ocr_errors}
+
+        # Step 2: Run full-page HTR across uploaded pages and split/map by question number
+        page_texts: list[str] = []
+        confidences: list[float] = []
+        for page in pages:
+            try:
+                page_res = htr_service.recognize_page(int(page["PageId"]))
+                text = str(page_res.get("text") or "").strip()
+                if text:
+                    page_texts.append(text)
+                if page_res.get("confidence_percent") is not None:
+                    confidences.append(float(page_res["confidence_percent"]))
+            except Exception as exc:
+                ocr_errors.append(f"صفحة {page['PageNumber']}: {exc}")
+
+        combined_text = "\n".join(page_texts).strip()
+        if not combined_text:
+            return {"pages_scanned": len(pages), "ocr_text": "", "ocr_errors": ocr_errors}
+
+        avg_conf = round(min(confidences), 2) if confidences else 0.0
+        numbered = split_numbered_blocks(combined_text)
+        raw_lines = [line.strip() for line in combined_text.splitlines() if line.strip()]
+
+        with self.manager.connection() as conn:
+            for idx, ans in enumerate(unmapped_needing_ocr):
+                ans_id = int(ans["AnswerId"])
+                q_num = int(ans["QuestionNumber"])
+                q_type = str(ans["QuestionType"])
+
+                extracted = numbered.get(q_num, "")
+                if not extracted:
+                    if len(answers) == 1:
+                        extracted = combined_text
+                    elif idx < len(raw_lines) and not numbered:
+                        extracted = raw_lines[idx]
+
+                if not extracted:
+                    continue
+
+                if q_type in {"MULTIPLE_CHOICE", "TRUE_FALSE"}:
+                    choices = conn.execute(
+                        "SELECT ChoiceId, ChoiceLabel, ChoiceText, IsCorrect FROM QuestionChoices WHERE QuestionId=? ORDER BY SortOrder",
+                        (ans["QuestionId"],),
+                    ).fetchall()
+                    choice_id = self._match_extracted_choice(extracted, list(choices))
+                    conn.execute(
+                        """UPDATE QuestionAnswers
+                           SET ExtractedText=?, SelectedChoiceId=COALESCE(?, SelectedChoiceId),
+                               OcrConfidence=?, NeedsOcrReview=?, IsEmptyAnswer=0, UpdatedAt=CURRENT_TIMESTAMP
+                           WHERE AnswerId=? AND IsApproved=0""",
+                        (extracted, choice_id, avg_conf, 1 if choice_id is None else 0, ans_id),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE QuestionAnswers
+                           SET ExtractedText=?, OcrConfidence=?, NeedsOcrReview=?, IsEmptyAnswer=0,
+                               UpdatedAt=CURRENT_TIMESTAMP
+                           WHERE AnswerId=? AND IsApproved=0""",
+                        (extracted, avg_conf, 1 if avg_conf < 60 else 0, ans_id),
+                    )
+
+        return {"pages_scanned": len(pages), "ocr_text": combined_text, "ocr_errors": ocr_errors}
+
+    def _apply_extracted_choice(self, answer_id: int, question_id: int, text: str) -> None:
+        with self.manager.connection() as conn:
+            choices = conn.execute(
+                "SELECT ChoiceId, ChoiceLabel, ChoiceText, IsCorrect FROM QuestionChoices WHERE QuestionId=? ORDER BY SortOrder",
+                (question_id,),
+            ).fetchall()
+            choice_id = self._match_extracted_choice(text, list(choices))
+            if choice_id is not None:
+                conn.execute(
+                    "UPDATE QuestionAnswers SET SelectedChoiceId=?, NeedsOcrReview=0, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=? AND IsApproved=0",
+                    (choice_id, answer_id),
+                )
+
+    def grade_answer_sheet(
+        self,
+        answer_sheet_id: int,
+        *,
+        htr_service: Any | None = None,
+        force_ocr: bool = False,
+    ) -> dict[str, Any]:
+        """Run OCR extraction (if pages exist) and evaluate every unapproved answer on a sheet."""
+        from backend.app.services.academic_service import ensure_answer_rows
+
+        with self.manager.connection() as conn:
+            sheet = conn.execute(
+                """SELECT S.AnswerSheetId, S.ExamStudentId, S.ProcessingStatus,
+                          ES.ExamId, ST.StudentId, ST.AcademicId, ST.FullName, E.TotalMarks
+                   FROM AnswerSheets S
+                   JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+                   JOIN Students ST ON ST.StudentId=ES.StudentId
+                   JOIN Exams E ON E.ExamId=ES.ExamId
+                   WHERE S.AnswerSheetId=?""",
+                (answer_sheet_id,),
+            ).fetchone()
+            if sheet is None:
+                raise GradingNotFoundError(f"Answer sheet {answer_sheet_id} was not found")
+            ensure_answer_rows(conn, answer_sheet_id)
+            answers = conn.execute(
+                """SELECT QA.AnswerId, QA.IsApproved, QA.ApprovedScore, Q.QuestionNumber, Q.MaxMarks
+                   FROM QuestionAnswers QA
+                   JOIN Questions Q ON Q.QuestionId=QA.QuestionId
+                   WHERE QA.AnswerSheetId=?
+                   ORDER BY Q.QuestionNumber""",
+                (answer_sheet_id,),
+            ).fetchall()
+
+        if not answers:
+            raise GradingConfigurationError("لا توجد أسئلة في هذا الاختبار بعد. أضف الأسئلة أو استخرجها من ملفات الاختبار أولاً.")
+
+        ocr_info = self._populate_answers_from_pages(answer_sheet_id, htr_service, force_ocr=force_ocr)
+
+        items: list[dict[str, Any]] = []
+        graded_count = 0
+        approved_count = 0
+        error_count = 0
+        total_score = 0.0
+        total_max = 0.0
+
+        for row in answers:
+            ans_id = int(row["AnswerId"])
+            max_m = float(row["MaxMarks"])
+            total_max += max_m
+            if int(row["IsApproved"]):
+                approved_count += 1
+                approved_val = float(row["ApprovedScore"] or 0.0)
+                total_score += approved_val
+                items.append({
+                    "answer_id": ans_id,
+                    "question_number": int(row["QuestionNumber"]),
+                    "status": "ALREADY_APPROVED",
+                    "suggested_score": approved_val,
+                    "max_marks": max_m,
+                })
+                continue
+            try:
+                ev = self.evaluate(ans_id)
+                graded_count += 1
+                if ev.get("suggested_score") is not None:
+                    total_score += float(ev["suggested_score"])
+                items.append(ev)
+            except Exception as exc:
+                error_count += 1
+                items.append({
+                    "answer_id": ans_id,
+                    "question_number": int(row["QuestionNumber"]),
+                    "status": "ERROR",
+                    "error": str(exc),
+                    "suggested_score": None,
+                    "max_marks": max_m,
+                })
+
+        sheet_status = refresh_answer_sheet_status(self.manager, answer_sheet_id)
+        percentage = round((total_score / total_max) * 100, 2) if total_max > 0 else 0.0
+        return {
+            "answer_sheet_id": answer_sheet_id,
+            "exam_id": int(sheet["ExamId"]),
+            "student_id": int(sheet["StudentId"]),
+            "academic_id": str(sheet["AcademicId"]),
+            "full_name": str(sheet["FullName"]),
+            "total_questions": len(answers),
+            "graded_count": graded_count,
+            "already_approved_count": approved_count,
+            "error_count": error_count,
+            "total_suggested_score": round(total_score, 2),
+            "max_marks": round(total_max, 2),
+            "percentage": percentage,
+            "answer_sheet_status": sheet_status,
+            "pages_scanned": ocr_info["pages_scanned"],
+            "ocr_text": ocr_info["ocr_text"],
+            "ocr_errors": ocr_info["ocr_errors"],
+            "items": items,
+        }
+
+    def grade_exam(
+        self,
+        exam_id: int,
+        *,
+        htr_service: Any | None = None,
+        force_ocr: bool = False,
+    ) -> dict[str, Any]:
+        """Grade all uploaded answer sheets for an exam in one batch."""
+        with self.manager.connection() as conn:
+            exam = conn.execute("SELECT ExamId, Title, TotalMarks FROM Exams WHERE ExamId=?", (exam_id,)).fetchone()
+            if exam is None:
+                raise GradingNotFoundError(f"Exam {exam_id} was not found")
+            q_count = int(conn.execute("SELECT COUNT(*) FROM Questions WHERE ExamId=?", (exam_id,)).fetchone()[0])
+            if q_count == 0:
+                raise GradingConfigurationError("لا توجد أسئلة في هذا الاختبار بعد. أضف الأسئلة أو استخرجها من نموذج الإجابة أولاً.")
+            enrolled_count = int(conn.execute("SELECT COUNT(*) FROM ExamStudents WHERE ExamId=?", (exam_id,)).fetchone()[0])
+            sheets = conn.execute(
+                """SELECT S.AnswerSheetId
+                   FROM AnswerSheets S
+                   JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+                   JOIN Students ST ON ST.StudentId=ES.StudentId
+                   WHERE ES.ExamId=?
+                   ORDER BY ST.FullName COLLATE NOCASE""",
+                (exam_id,),
+            ).fetchall()
+
+        if not sheets:
+            raise GradingConfigurationError("لا توجد أوراق إجابة مرفوعة للطلاب في هذا الاختبار بعد.")
+
+        sheet_results: list[dict[str, Any]] = []
+        for row in sheets:
+            sheet_results.append(
+                self.grade_answer_sheet(
+                    int(row["AnswerSheetId"]),
+                    htr_service=htr_service,
+                    force_ocr=force_ocr,
+                )
+            )
+
+        avg_pct = round(sum(item["percentage"] for item in sheet_results) / len(sheet_results), 2) if sheet_results else 0.0
+        return {
+            "exam_id": exam_id,
+            "exam_title": str(exam["Title"]),
+            "question_count": q_count,
+            "enrolled_count": enrolled_count,
+            "graded_sheets_count": len(sheet_results),
+            "missing_sheets_count": max(0, enrolled_count - len(sheet_results)),
+            "average_suggested_percent": avg_pct,
+            "sheets": sheet_results,
+        }
+
 
 def math_isclose(left: float, right: float, tolerance: float = 0.01) -> bool:
     return abs(float(left) - float(right)) <= tolerance
+

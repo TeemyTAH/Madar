@@ -22,3 +22,5 @@ storage/*.sqlite3-*
 storage/original_images/
 storage/processed_images/
 storage/exports/
+storage/exam_documents/
+storage/student_documents/

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, healthCheck } from '../lib/api'
 import { Alert, Button, Card, Empty, Loading, PageTitle, Stat } from '../components/common'
 
-export default function Dashboard({ onOpenExam }) {
+export default function Dashboard({ user, onOpenExam, onNavigate }) {
   const [data, setData] = useState(null)
   const [health, setHealth] = useState(null)
   const [error, setError] = useState('')
@@ -30,27 +30,58 @@ export default function Dashboard({ onOpenExam }) {
 
   if (busy && !data) return <Loading label="جارٍ تحميل لوحة المعلومات..." />
 
+  const role = user?.role_name || 'Teacher'
   const summary = data?.summary || {}
-  const metrics = [
-    ['الطلاب', summary.Students, '♙', 'blue'],
-    ['الاختبارات', summary.Exams, '▤', 'violet'],
-    ['المعلمون النشطون', summary.ActiveTeachers, '♧', 'teal'],
-    ['التسجيلات', summary.Enrollments, '◎', 'amber'],
-    ['أوراق الإجابة', summary.AnswerSheets, '▧', 'blue'],
-    ['الصفحات المرفوعة', summary.AnswerPages, '▤', 'violet'],
-    ['إجابات معتمدة', summary.ApprovedAnswers, '✓', 'teal'],
-    ['بانتظار مراجعة OCR', summary.PendingOcrReview, '⌕', 'amber'],
-  ]
+  const metrics = role === 'Teacher'
+    ? [
+        ['مقرراتي', summary.Courses, '▦', 'blue'],
+        ['طلابي', summary.Students, '♙', 'teal'],
+        ['اختباراتي', summary.Exams, '▤', 'violet'],
+        ['التسجيلات', summary.Enrollments, '◎', 'amber'],
+        ['أوراق الإجابة', summary.AnswerSheets, '▧', 'blue'],
+        ['الصفحات المرفوعة', summary.AnswerPages, '▤', 'violet'],
+        ['إجابات معتمدة', summary.ApprovedAnswers, '✓', 'teal'],
+        ['بانتظار مراجعة التصحيح', summary.PendingGradingReview, '⌕', 'amber'],
+      ]
+    : [
+        ['المقررات', summary.Courses, '▦', 'blue'],
+        ['الطلاب', summary.Students, '♙', 'teal'],
+        ['الاختبارات', summary.Exams, '▤', 'violet'],
+        ['المعلمون النشطون', summary.ActiveTeachers, '♧', 'teal'],
+        ['التسجيلات', summary.Enrollments, '◎', 'amber'],
+        ['أوراق الإجابة', summary.AnswerSheets, '▧', 'blue'],
+        ['الصفحات المرفوعة', summary.AnswerPages, '▤', 'violet'],
+        ['إجابات معتمدة', summary.ApprovedAnswers, '✓', 'teal'],
+        ['بانتظار مراجعة OCR', summary.PendingOcrReview, '⌕', 'amber'],
+      ]
+
+  const roleBanner = role === 'Admin'
+    ? { tone: 'admin', title: 'وضع مسؤول النظام (Admin)', text: 'لديك صلاحية شاملة لإدارة المستخدمين، استعراض جميع المقررات والاختبارات، حذف السجلات، واعتماد الدرجات النهائية.' }
+    : role === 'Teacher'
+      ? { tone: 'teacher', title: 'مساحة عمل المعلم المستقلة (Teacher)', text: 'تعرض هذه المساحة مقرراتك واختباراتك وطلابك فقط. يمكنك رفع الاختبار ونموذج الإجابة وتشغيل التصحيح الآلي ومراجعة الدرجات.' }
+      : { tone: 'reviewer', title: 'وضع المراجع — قراءة فقط (Reviewer)', text: 'يمكنك الاطلاع على جميع الاختبارات والأوراق وكشوف الدرجات وتصدير التقارير دون تعديل أو حذف البيانات.' }
 
   return (
     <div className="page-stack">
       <PageTitle
-        eyebrow="نظرة عامة"
-        title="لوحة مدار"
-        subtitle="متابعة الاختبارات والإجابات والمعالجة والتصحيح من مكان واحد."
-        actions={<Button variant="secondary" onClick={load} disabled={busy}>↻ تحديث البيانات</Button>}
+        eyebrow={role === 'Teacher' ? 'مساحة عملي' : 'نظرة عامة شاملة'}
+        title={role === 'Teacher' ? `مرحباً ${user?.full_name || user?.username}` : 'لوحة مدار'}
+        subtitle={role === 'Teacher'
+          ? 'متابعة مقرراتك واختباراتك وعملية التصحيح من مكان واحد.'
+          : 'متابعة الاختبارات والإجابات والمعالجة والتصحيح على مستوى النظام.'}
+        actions={
+          <div className="inline-actions">
+            {role === 'Admin' && onNavigate && <Button variant="secondary" onClick={() => onNavigate('users')}>♧ إدارة المستخدمين</Button>}
+            {role !== 'Reviewer' && onNavigate && <Button onClick={() => onNavigate('exams')}>＋ الاختبارات والتصحيح</Button>}
+            <Button variant="secondary" onClick={load} disabled={busy}>↻ تحديث البيانات</Button>
+          </div>
+        }
       />
       {error && <Alert tone="danger">{error}</Alert>}
+      <div className={`role-banner role-banner-${roleBanner.tone}`}>
+        <strong>{roleBanner.title}</strong>
+        <span>{roleBanner.text}</span>
+      </div>
       {health && (
         <div className="connection-strip">
           <span className="connection-dot" />
@@ -72,16 +103,26 @@ export default function Dashboard({ onOpenExam }) {
         ))}
       </div>
       <div className="dashboard-columns">
-        <Card title="أحدث الاختبارات" subtitle="آخر الاختبارات المسجلة في قاعدة البيانات">
+        <Card title={role === 'Teacher' ? 'أحدث اختباراتي' : 'أحدث الاختبارات في النظام'} subtitle={role === 'Teacher' ? 'الاختبارات المرتبطة بحسابك فقط' : 'آخر الاختبارات المسجلة في قاعدة البيانات'}>
           {data?.recent_exams?.length ? (
             <div className="table-wrap">
               <table>
-                <thead><tr><th>الاختبار</th><th>المادة</th><th>التاريخ</th><th>الطلاب</th><th /></tr></thead>
+                <thead>
+                  <tr>
+                    <th>الاختبار</th>
+                    <th>المادة</th>
+                    {role !== 'Teacher' && <th>المنشئ</th>}
+                    <th>التاريخ</th>
+                    <th>الطلاب</th>
+                    <th />
+                  </tr>
+                </thead>
                 <tbody>
                   {data.recent_exams.map((exam) => (
                     <tr key={exam.ExamId}>
                       <td><strong>{exam.Title}</strong><small className="cell-sub">#{exam.ExamId}</small></td>
-                      <td>{exam.SubjectName}</td>
+                      <td>{exam.CourseName || exam.SubjectName}</td>
+                      {role !== 'Teacher' && <td>{exam.CreatedByFullName || '—'}</td>}
                       <td>{formatDate(exam.ExamDate)}</td>
                       <td>{formatNumber(exam.EnrolledCount)}</td>
                       <td><Button size="sm" variant="ghost" onClick={() => onOpenExam(exam.ExamId)}>فتح الاختبار ←</Button></td>
@@ -90,7 +131,7 @@ export default function Dashboard({ onOpenExam }) {
                 </tbody>
               </table>
             </div>
-          ) : <Empty title="لا توجد اختبارات" detail="أنشئ أول اختبار لتبدأ إدارة عملية التصحيح." />}
+          ) : <Empty title="لا توجد اختبارات بعد" detail={role === 'Teacher' ? 'أنشئ أول اختبار في مساحة عملك لتبدأ رفع نموذج الإجابة وتصحيح أوراق طلابك.' : 'أنشئ أول اختبار لتبدأ إدارة عملية التصحيح.'} />}
         </Card>
         <Card title="مؤشرات المعالجة" subtitle="حالة سير العمل في النظام">
           <div className="process-list">
@@ -101,7 +142,7 @@ export default function Dashboard({ onOpenExam }) {
           </div>
           <div className="workflow-note">
             <span>ⓘ</span>
-            <p>الدرجات النهائية لا تظهر إلا بعد اعتماد جميع إجابات الطالب. اقتراحات الذكاء الاصطناعي لا تعتمد تلقائياً.</p>
+            <p>الدرجات النهائية تُعتمد بواسطة مسؤول النظام بعد التصحيح الآلي ومراجعة المعلم. اقتراحات الذكاء الاصطناعي لا تُعتمد تلقائياً.</p>
           </div>
         </Card>
       </div>

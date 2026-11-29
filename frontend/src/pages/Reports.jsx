@@ -1,7 +1,7 @@
 import { formatDate, formatNumber } from '../lib/format'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import { Alert, Button, Card, Empty, Loading, PageTitle, Status } from '../components/common'
+import { Alert, Card, Empty, Loading, PageTitle, Status } from '../components/common'
 
 export default function Reports() {
   const [students, setStudents] = useState([])

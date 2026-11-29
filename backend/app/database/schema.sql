@@ -24,22 +24,64 @@ CREATE TABLE Users (
     LastLoginAt TEXT
 );
 
+CREATE TABLE Courses (
+    CourseId INTEGER PRIMARY KEY AUTOINCREMENT,
+    CourseCode TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    CourseName TEXT NOT NULL,
+    Description TEXT,
+    AcademicYear TEXT,
+    Semester TEXT,
+    CreatedByUserId INTEGER,
+    IsActive INTEGER NOT NULL DEFAULT 1 CHECK (IsActive IN (0, 1)),
+    CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UpdatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (CreatedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL
+);
+
 CREATE TABLE Students (
     StudentId INTEGER PRIMARY KEY AUTOINCREMENT,
     AcademicId TEXT NOT NULL UNIQUE,
     FullName TEXT NOT NULL,
-    CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    CreatedByUserId INTEGER,
+    CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (CreatedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL
+);
+
+CREATE TABLE CourseStudents (
+    CourseStudentId INTEGER PRIMARY KEY AUTOINCREMENT,
+    CourseId INTEGER NOT NULL,
+    StudentId INTEGER NOT NULL,
+    EnrolledAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (CourseId) REFERENCES Courses(CourseId) ON DELETE CASCADE,
+    FOREIGN KEY (StudentId) REFERENCES Students(StudentId) ON DELETE CASCADE,
+    UNIQUE (CourseId, StudentId)
 );
 
 CREATE TABLE Exams (
     ExamId INTEGER PRIMARY KEY AUTOINCREMENT,
     CreatedByUserId INTEGER,
+    CourseId INTEGER,
     Title TEXT NOT NULL,
     SubjectName TEXT NOT NULL,
     ExamDate TEXT,
     TotalMarks NUMERIC NOT NULL CHECK (TotalMarks > 0),
     CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (CreatedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL
+    FOREIGN KEY (CreatedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL,
+    FOREIGN KEY (CourseId) REFERENCES Courses(CourseId) ON DELETE SET NULL
+);
+
+CREATE TABLE ExamDocuments (
+    DocumentId INTEGER PRIMARY KEY AUTOINCREMENT,
+    ExamId INTEGER NOT NULL,
+    DocumentType TEXT NOT NULL CHECK (DocumentType IN ('EXAM_PAPER', 'MODEL_ANSWER')),
+    OriginalFilename TEXT NOT NULL,
+    StoredPath TEXT NOT NULL UNIQUE,
+    MediaType TEXT NOT NULL,
+    FileSizeBytes INTEGER NOT NULL CHECK (FileSizeBytes > 0),
+    UploadedByUserId INTEGER,
+    CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (ExamId) REFERENCES Exams(ExamId) ON DELETE CASCADE,
+    FOREIGN KEY (UploadedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL
 );
 
 CREATE TABLE ExamStudents (
@@ -667,7 +709,13 @@ END;
 -- =========================
 -- Indexes
 -- =========================
+CREATE INDEX IX_Courses_CreatedByUserId ON Courses(CreatedByUserId);
+CREATE INDEX IX_Students_CreatedByUserId ON Students(CreatedByUserId);
+CREATE INDEX IX_CourseStudents_CourseId ON CourseStudents(CourseId);
+CREATE INDEX IX_CourseStudents_StudentId ON CourseStudents(StudentId);
 CREATE INDEX IX_Exams_CreatedByUserId ON Exams(CreatedByUserId);
+CREATE INDEX IX_Exams_CourseId ON Exams(CourseId);
+CREATE INDEX IX_ExamDocuments_ExamId ON ExamDocuments(ExamId);
 CREATE INDEX IX_ExamStudents_ExamId ON ExamStudents(ExamId);
 CREATE INDEX IX_ExamStudents_StudentId ON ExamStudents(StudentId);
 CREATE INDEX IX_Questions_ExamId ON Questions(ExamId);
@@ -693,5 +741,14 @@ CREATE INDEX IX_BackupHistory_PerformedByUserId ON BackupHistory(PerformedByUser
 
 INSERT INTO SchemaMigrations (Version, Description)
 VALUES (1, 'Unified initial Madar schema: questions, multi-page answers, rubric evaluations, and AI run tracking.');
+
+INSERT INTO SchemaMigrations (Version, Description)
+VALUES (2, 'Exam paper and model-answer document storage.');
+
+INSERT INTO SchemaMigrations (Version, Description)
+VALUES (3, 'Course catalog, course-student membership, and exam-course relationships.');
+
+INSERT INTO SchemaMigrations (Version, Description)
+VALUES (4, 'Student ownership tracking for per-teacher workspace isolation.');
 
 COMMIT;

@@ -30,9 +30,46 @@ def _service(request: Request) -> HTRService:
     return HTRService(manager, engine=engine)
 
 
+def _ensure_teacher_page_access(manager, page_id: int, request: Request) -> None:
+    actor = getattr(request.state, "current_user", None)
+    if not actor or actor.get("RoleName") != "Teacher":
+        return
+    with manager.connection() as conn:
+        row = conn.execute(
+            """SELECT E.CreatedByUserId FROM AnswerPages P
+               JOIN AnswerSheets S ON S.AnswerSheetId=P.AnswerSheetId
+               JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+               JOIN Exams E ON E.ExamId=ES.ExamId
+               WHERE P.PageId=?""",
+            (page_id,),
+        ).fetchone()
+    if row is not None and row["CreatedByUserId"] is not None and int(row["CreatedByUserId"]) != int(actor["UserId"]):
+        raise HTTPException(status_code=403, detail="لا يمكنك معالجة صفحة تابعة لمعلم آخر.")
+
+
+def _ensure_teacher_answer_access(manager, answer_id: int, request: Request) -> None:
+    actor = getattr(request.state, "current_user", None)
+    if not actor or actor.get("RoleName") != "Teacher":
+        return
+    with manager.connection() as conn:
+        row = conn.execute(
+            """SELECT E.CreatedByUserId FROM QuestionAnswers QA
+               JOIN AnswerSheets S ON S.AnswerSheetId=QA.AnswerSheetId
+               JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+               JOIN Exams E ON E.ExamId=ES.ExamId
+               WHERE QA.AnswerId=?""",
+            (answer_id,),
+        ).fetchone()
+    if row is not None and row["CreatedByUserId"] is not None and int(row["CreatedByUserId"]) != int(actor["UserId"]):
+        raise HTTPException(status_code=403, detail="لا يمكنك معالجة إجابة تابعة لمعلم آخر.")
+
+
 @router.post("/pages/{page_id}/recognize")
 def recognize_page(page_id: int, request: Request):
     """Detect and transcribe every handwriting line on an answer page."""
+    manager = getattr(request.app.state, "db_manager", None)
+    if manager is not None:
+        _ensure_teacher_page_access(manager, page_id, request)
     try:
         return _service(request).recognize_page(page_id)
     except HTRNotFoundError as exc:
@@ -50,6 +87,9 @@ def recognize_page(page_id: int, request: Request):
 @router.post("/answers/{answer_id}/recognize")
 def recognize_answer(answer_id: int, request: Request):
     """Recognize only the page regions explicitly linked to one question answer."""
+    manager = getattr(request.app.state, "db_manager", None)
+    if manager is not None:
+        _ensure_teacher_answer_access(manager, answer_id, request)
     try:
         return _service(request).recognize_answer(answer_id)
     except HTRNotFoundError as exc:

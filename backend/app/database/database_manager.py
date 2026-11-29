@@ -55,6 +55,7 @@ class DatabaseManager:
             self.processed_images_dir,
             self.exports_dir,
             self.backups_dir,
+            self.storage_dir / "exam_documents",
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -124,6 +125,8 @@ class DatabaseManager:
 
         if self.db_path.exists():
             self._validate_database_file(self.db_path)
+            self._apply_release_migrations()
+            self._validate_database_file(self.db_path)
             return self.db_path
 
         script = self.schema_sql_path.read_text(encoding="utf-8")
@@ -142,7 +145,91 @@ class DatabaseManager:
         else:
             conn.close()
 
+        self._apply_release_migrations()
+        self._validate_database_file(self.db_path)
         return self.db_path
+
+    def _apply_release_migrations(self) -> None:
+        """Apply additive release migrations without replacing existing data."""
+        with self.connection() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS ExamDocuments (
+                    DocumentId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ExamId INTEGER NOT NULL,
+                    DocumentType TEXT NOT NULL CHECK (DocumentType IN ('EXAM_PAPER', 'MODEL_ANSWER')),
+                    OriginalFilename TEXT NOT NULL,
+                    StoredPath TEXT NOT NULL UNIQUE,
+                    MediaType TEXT NOT NULL,
+                    FileSizeBytes INTEGER NOT NULL CHECK (FileSizeBytes > 0),
+                    UploadedByUserId INTEGER,
+                    CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (ExamId) REFERENCES Exams(ExamId) ON DELETE CASCADE,
+                    FOREIGN KEY (UploadedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL
+                )"""
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS IX_ExamDocuments_ExamId ON ExamDocuments(ExamId)")
+
+            # Phase 7/8 academic catalog migration. Keep all existing records intact.
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS Courses (
+                    CourseId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    CourseCode TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    CourseName TEXT NOT NULL,
+                    Description TEXT,
+                    AcademicYear TEXT,
+                    Semester TEXT,
+                    CreatedByUserId INTEGER,
+                    IsActive INTEGER NOT NULL DEFAULT 1 CHECK (IsActive IN (0, 1)),
+                    CreatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (CreatedByUserId) REFERENCES Users(UserId) ON DELETE SET NULL
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS CourseStudents (
+                    CourseStudentId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    CourseId INTEGER NOT NULL,
+                    StudentId INTEGER NOT NULL,
+                    EnrolledAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (CourseId) REFERENCES Courses(CourseId) ON DELETE CASCADE,
+                    FOREIGN KEY (StudentId) REFERENCES Students(StudentId) ON DELETE CASCADE,
+                    UNIQUE (CourseId, StudentId)
+                )"""
+            )
+            exam_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(Exams)").fetchall()}
+            if "CourseId" not in exam_columns:
+                conn.execute(
+                    "ALTER TABLE Exams ADD COLUMN CourseId INTEGER REFERENCES Courses(CourseId) ON DELETE SET NULL"
+                )
+            student_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(Students)").fetchall()}
+            if "CreatedByUserId" not in student_columns:
+                conn.execute(
+                    "ALTER TABLE Students ADD COLUMN CreatedByUserId INTEGER REFERENCES Users(UserId) ON DELETE SET NULL"
+                )
+            conn.execute("CREATE INDEX IF NOT EXISTS IX_Courses_CreatedByUserId ON Courses(CreatedByUserId)")
+            conn.execute("CREATE INDEX IF NOT EXISTS IX_Students_CreatedByUserId ON Students(CreatedByUserId)")
+            conn.execute("CREATE INDEX IF NOT EXISTS IX_CourseStudents_CourseId ON CourseStudents(CourseId)")
+            conn.execute("CREATE INDEX IF NOT EXISTS IX_CourseStudents_StudentId ON CourseStudents(StudentId)")
+            conn.execute("CREATE INDEX IF NOT EXISTS IX_Exams_CourseId ON Exams(CourseId)")
+
+            current = self._schema_version(conn) or 0
+            if current < 2:
+                conn.execute(
+                    "INSERT INTO SchemaMigrations (Version, Description) VALUES (2, ?)",
+                    ("Exam paper and model-answer document storage.",),
+                )
+                current = 2
+            if current < 3:
+                conn.execute(
+                    "INSERT INTO SchemaMigrations (Version, Description) VALUES (3, ?)",
+                    ("Course catalog, course-student membership, and exam-course relationships.",),
+                )
+                current = 3
+            if current < 4:
+                conn.execute(
+                    "INSERT INTO SchemaMigrations (Version, Description) VALUES (4, ?)",
+                    ("Student ownership tracking for per-teacher workspace isolation.",),
+                )
 
     @staticmethod
     def _validate_connection(conn: sqlite3.Connection) -> None:

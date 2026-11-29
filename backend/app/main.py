@@ -32,7 +32,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Madar - Smart Arabic Grader",
     description="Local AI-powered Arabic examination grading system.",
-    version="1.3.0",
+    version="1.6.0",
     lifespan=lifespan,
 )
 
@@ -53,7 +53,7 @@ async def root():
         "project": "Madar",
         "service": "Smart Arabic Grader API",
         "status": "running",
-        "version": "1.3.0",
+        "version": "1.6.0",
     }
 
 
@@ -71,6 +71,7 @@ def health_check():
             "database": "connected",
             "database_path": app.state.database_path,
             "authentication": "enabled",
+            "version": "1.6.0",
         }
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Database connection failed.") from exc

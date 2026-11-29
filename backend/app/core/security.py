@@ -131,7 +131,9 @@ def install_api_auth_middleware(app) -> None:
         path = request.url.path
         public_paths = {
             "/api/v1/auth/bootstrap-admin",
+            "/api/v1/auth/bootstrap-status",
             "/api/v1/auth/login",
+            "/api/v1/auth/register",
         }
         normalized_path = path.rstrip("/")
         if path.startswith("/api/v1/") and normalized_path not in public_paths:
@@ -155,13 +157,13 @@ def install_api_auth_middleware(app) -> None:
             if row is None or int(row["IsActive"]) != 1:
                 return JSONResponse(status_code=401, content={"detail": "User is inactive or no longer exists"})
             role = str(row["RoleName"])
+            restricted_upload_write = path.startswith("/api/v1/uploads/") and request.method.upper() != "GET"
             restricted_ai_path = (
-                path.startswith("/api/v1/uploads/")
-                or path.startswith("/api/v1/ai/")
+                path.startswith("/api/v1/ai/")
                 or path.startswith("/api/v1/grading/")
             )
             restricted_region_write = path.startswith("/api/v1/answers/") and request.method.upper() != "GET"
-            if (restricted_ai_path or restricted_region_write) and role not in {"Admin", "Teacher"}:
+            if (restricted_upload_write or restricted_ai_path or restricted_region_write) and role not in {"Admin", "Teacher"}:
                 return JSONResponse(status_code=403, content={"detail": "Teacher or Admin role required for this operation"})
             request.state.current_user = dict(row)
         return await call_next(request)

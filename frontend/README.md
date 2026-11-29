@@ -49,20 +49,24 @@ Vite يمرر `/api/v1` و`/health` إلى `http://127.0.0.1:8000` افتراض�
 
 1. شغّل الـBackend أولاً؛ سيهيئ SQLite في `storage/SmartArabicGraderDB.sqlite3` دون استبدال قاعدة بيانات موجودة وصالحة.
 2. إذا لم يوجد Admin، اختر «إعداد أول مسؤول» وأنشئ الحساب الأول. كلمة المرور 12 حرفاً على الأقل.
-3. إذا كان Admin موجوداً، استخدم «تسجيل الدخول»؛ لا تحاول إعادة Bootstrap.
-4. ينتهي رمز الدخول بعد 8 ساعات، ويحفظ في `sessionStorage` حتى إغلاق جلسة المتصفح.
+3. يمكن لأي معلم جديد اختيار «مستخدم جديد»؛ التسجيل العام ينشئ دور `Teacher` فقط ويبدأ جلسة الدخول مباشرة. لا يمكن إرسال دور Admin من نموذج التسجيل.
+4. المستخدم السابق يختار «تسجيل الدخول» باسم المستخدم وكلمة المرور.
+5. ينتهي رمز الدخول بعد 8 ساعات، ويحفظ في `sessionStorage` حتى إغلاق جلسة المتصفح.
 
 ## الوظائف المتصلة بالـAPI
 
 - لوحة المعلومات ومؤشرات قاعدة البيانات.
 - إدارة الطلاب والاختبارات والأسئلة.
+- مفتاح إجابة منظم لكل سؤال: خيار صحيح، إجابات مقبولة، إجابة نموذجية، أو Rubric.
 - تسجيل الطلاب في الاختبارات.
-- رفع صفحات الإجابة، مع حد 20 MB للصورة.
+- رفع صفحات الإجابة بصور متعددة أو التقاط مباشر بالكاميرا، مع حد 20 MB للصورة.
+- رفع ملف PDF لإجابات الطالب (حتى 30 صفحة / 30 MB) وتحويل كل صفحة إلى صورة للمعالجة.
+- رفع ملف ورقة الاختبار وملف نموذج الإجابة (PDF / DOCX / صور) وربطهما بسجل الاختبار.
 - عرض الصور الأصلية والمعالجة من مسارات محمية.
 - تحديد مناطق الإجابة بإحداثيات نسبية وربط أكثر من منطقة بالسؤال.
 - تشغيل HTR لكل إجابة، ومراجعة النص المستخرج.
 - تشغيل التقييم، ومراجعة المعلم، والاعتماد النهائي بواسطة Admin.
-- التقارير وكشف الدرجات وتنزيل Excel/CSV.
+- التقارير وكشف الدرجات وتنزيل Excel/CSV من تبويب النتائج.
 - إنشاء حسابات Admin وTeacher وReviewer.
 
 ## الصلاحيات
@@ -90,3 +94,15 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 ```
 
 ينفذ السكربت `npm ci` ثم ESLint ثم `vite build` باستخدام الإصدارات المثبتة في `package-lock.json`.
+
+## ملاحظة حول نموذج الإجابة
+
+ملف نموذج الإجابة المرفوع يُحفظ كمرفق مرجعي مرتبط بالاختبار. محرك التصحيح يستخدم مفتاح الإجابة الذي يدخله المعلم داخل تبويب «الأسئلة» لكل سؤال؛ لا يتم استخراج مفتاح الإجابة تلقائياً من ملف PDF/DOCX في هذه النسخة.
+
+
+## Course and exam workflow
+
+- Open **المقررات** to create a course and associate existing students with it.
+- Create exams from **الاختبارات** and select the course. Course members are enrolled automatically; adding a student to the course later also adds them to its linked exams.
+- The answer upload selector shows the enrolled student names from the database.
+- Use the exam workspace tabs to enter questions, upload exam/model-answer reference files, capture multiple images or PDFs, review HTR/grading, and export approved results to Excel/CSV.
