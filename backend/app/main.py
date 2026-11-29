@@ -1,8 +1,8 @@
 from contextlib import asynccontextmanager
-
+import os
 from fastapi import FastAPI, HTTPException
-
 from backend.app.api.endpoints.academic import router as academic_router
+from fastapi.middleware.cors import CORSMiddleware
 from backend.app.api.endpoints.ai import router as ai_router
 from backend.app.api.endpoints.answers import router as answers_router
 from backend.app.api.endpoints.auth import router as auth_router
@@ -40,6 +40,21 @@ install_api_auth_middleware(app)
 
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(academic_router, prefix="/api/v1")
+# Railway serves the frontend and API from separate domains. Keep the allowed
+# browser origins explicit and configurable; local development uses Vite's proxy.
+cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("MADAR_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 app.include_router(uploads_router, prefix="/api/v1")
 app.include_router(ai_router, prefix="/api/v1")
 app.include_router(grading_router, prefix="/api/v1")
