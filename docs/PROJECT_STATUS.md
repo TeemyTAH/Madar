@@ -1,45 +1,62 @@
-# Madar Project Status
+# Madar Project Status — Initial Integrated Academic Release
 
 ## Delivery state
 
-- Phase 1 — Database foundation and integrity: completed baseline; original schema and database preserved.
-- Phase 2 — Arabic HTR engine: implemented; actual ONNX smoke test remains dependent on the target machine and representative handwriting validation.
+- Phase 1 — Database foundation and integrity: completed.
+- Phase 2 — Arabic HTR engine: implemented; production accuracy remains subject to representative handwriting validation.
 - Phase 3 — Backend image/HTR processing integration: implemented and covered by tests.
 - Phase 4 — Objective grading and review-only rubric baseline: implemented and covered by tests.
 - Phase 5 — Academic management and access control: implemented and covered by tests.
-- Phase 6 — Reports, analytics, and exports: implemented and covered by tests.
-- Phase 7 — Arabic RTL React interface: implemented with login/bootstrap, role-aware navigation, dashboard, student/exam/question management, enrollments, answer upload, OCR/answer review, grade review/approval, reports, and exports.
-- Phase 8 — Frontend/API/database integration: implemented for the local-first workflow. The browser calls authenticated REST endpoints; it never connects to SQLite directly. Added authenticated page listing and image-serving routes so teachers can inspect the source answer pages and map answer regions.
+- Phase 6 — Reports, analytics, and Excel/CSV exports: implemented and covered by tests.
+- Phase 7 — Arabic RTL React interface: integrated with role-aware navigation and teacher workflows.
+- Phase 8 — Frontend/API/database integration: integrated for courses, students, course-linked exams, questions, attachments, answer uploads, HTR, review, approval, and exports.
 
 ## Current verification
 
-- `python -m compileall -q backend ai_engine` — PASS
-- `python -m pytest -q` — 63 passed
-- Database schema integrity tests — PASS
-- Database manager tests — PASS
-- Academic lifecycle and authentication tests — PASS
-- Reporting calculations and final-score exclusion tests — PASS
-- XLSX workbook generation and worksheet validation — PASS
-- UTF-8 BOM CSV export validation — PASS
-- Export audit logging — PASS
-- OpenAPI route registration for page listing and protected image delivery — PASS
-- New API integration tests for page listing, original/processed image delivery, and path traversal protection — PASS
-- Frontend `npm ci`, ESLint, and production Vite build — pending verification on the target Windows machine using `scripts/verify_frontend.ps1`; the package registry was not reachable from the build environment used for this handoff.
+- Backend compilation: PASS.
+- Backend test suite: **70 passed**.
+- Additive SQLite migration from schema v2 to v3: PASS; existing student and exam data preserved.
+- Course API and course-student auto-enrollment integration tests: PASS.
+- Public Teacher registration and role-escalation rejection: PASS.
+- Exam-paper/model-answer upload, listing, and download: PASS.
+- Multi-page PDF answer packet conversion: PASS.
+- Reviewer read-only access and write denial: PASS.
+- Existing HTR, grading, image processing, reporting, final approval, and Excel/CSV export tests: PASS.
+- Frontend syntax parse: 13 JS/JSX files parsed with zero syntax errors.
+- Frontend npm install/lint/build: not verified in this packaging environment because npm registry access timed out; run on Windows with `npm ci`, `npm run lint`, and `npm run build`.
+
+## Workflow capabilities
+
+1. Admin signs in with the Admin account; existing users sign in; new users self-register as Teacher.
+2. Teacher creates courses and associates existing student records with each course.
+3. Teacher creates exams linked to courses; course members are enrolled automatically, including students added later.
+4. Teacher enters questions and structured answer keys, and attaches the original exam paper and model-answer reference.
+5. Teacher selects the enrolled student from the database and uploads multiple images, captures with a mobile camera, or uploads a multi-page PDF.
+6. Madar processes pages; teacher maps answer regions, runs HTR, reviews extracted text, and reviews score suggestions.
+7. Teacher adjusts scores; Admin approves final scores. The Results tab exports Excel or CSV.
 
 ## Important limitations
 
-- HTR accuracy is not established by the two-line golden sample; the current model is a baseline only.
-- Rubric evaluation is a transparent lexical evidence-overlap heuristic, not a trained semantic understanding model.
-- Model training/fine-tuning and language-model integration are deferred to the expansion/integration work.
-- API authentication/authorization is implemented, but production hardening remains necessary: HTTPS, network controls, rate limiting, password reset, token revocation, and backup policy.
-- The initial Admin account must be bootstrapped once if no Admin record exists. The supplied sample `demo_teacher` has a placeholder password hash and is not a usable login.
-- Final score statistics and exports intentionally exclude all unapproved scores. A student's total appears only when every configured question has a final approved score.
+- Uploaded model-answer files are references; the system does not automatically extract structured answer keys from PDF/DOCX.
+- HTR confidence is not a calibrated accuracy guarantee; extracted text requires visual review.
+- Rubric evaluation is a transparent lexical evidence-overlap heuristic, not a trained semantic grading model.
+- Final-grade totals and exports exclude unapproved scores.
+- Production deployment still requires HTTPS, network controls, rate limiting, token lifecycle hardening, and verified backup/recovery.
 
-## Remaining release validation
+## Local run
 
-1. Run `scripts/verify_frontend.ps1` on Windows to install the locked frontend dependencies, run ESLint, and build the production bundle.
-2. Start the backend and frontend in two terminals and complete a real browser workflow: bootstrap/login, create student and exam, configure questions, enroll, upload a real answer page, map regions, run HTR, review text, evaluate, adjust/approve scores, and export a gradebook.
-3. Run the ONNX HTR smoke test with representative local handwriting samples and expand the golden dataset before making accuracy claims.
-4. Complete production hardening before any public deployment: HTTPS, network controls, rate limiting, token lifecycle, and verified backup/recovery.
+Backend from project root:
 
-The frontend/API integration is implemented in this package; these remaining checks are release validation on the target Windows environment, not a claim that HTR accuracy or production deployment has already been validated.
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+Frontend from `frontend` in a second terminal:
+
+```powershell
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/`. If 5173 is occupied, use `npm run dev -- --host 127.0.0.1 --port 5174`.

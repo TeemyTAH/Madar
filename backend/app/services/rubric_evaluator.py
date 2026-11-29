@@ -15,15 +15,29 @@ _ARABIC_STOPWORDS = {
 _ENGLISH_STOPWORDS = {"the", "a", "an", "is", "are", "of", "to", "in", "on", "and", "or", "for", "with"}
 
 
+def _normalize_arabic_token(token: str) -> str:
+    token = token.casefold()
+    for prefix in ("وال", "بال", "فال", "كال", "لل", "ال"):
+        if token.startswith(prefix) and len(token) - len(prefix) >= 3:
+            token = token[len(prefix):]
+            break
+    else:
+        if token and token[0] in {"و", "ف", "ب", "ل", "ك"} and len(token) >= 5 and "\u0621" <= token[1] <= "\u064a":
+            token = token[1:]
+    return token
+
+
 def evidence_tokens(text: str) -> set[str]:
     value = unicodedata.normalize("NFC", str(text or ""))
     value = _ARABIC_DIACRITICS.sub("", value).replace("ـ", "")
-    value = value.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي"}))
-    tokens = {token.casefold() for token in _TOKEN_RE.findall(value)}
-    return {
-        token for token in tokens
-        if token not in _ARABIC_STOPWORDS and token not in _ENGLISH_STOPWORDS and len(token) > 1
-    }
+    value = value.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه"}))
+    raw_tokens = {token.casefold() for token in _TOKEN_RE.findall(value)}
+    cleaned: set[str] = set()
+    for token in raw_tokens:
+        if token in _ARABIC_STOPWORDS or token in _ENGLISH_STOPWORDS or len(token) <= 1:
+            continue
+        cleaned.add(_normalize_arabic_token(token))
+    return cleaned
 
 
 @dataclass(frozen=True)

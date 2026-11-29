@@ -45,11 +45,16 @@ def test_phase_3_and_4_routes_are_registered():
     assert "/api/v1/answers/{answer_id}/regions" in paths
     assert "/api/v1/auth/bootstrap-admin" in paths
     assert "/api/v1/auth/login" in paths
+    assert "/api/v1/auth/register" in paths
+    assert "/api/v1/auth/bootstrap-status" in paths
     assert "/api/v1/academic/students" in paths
     assert "/api/v1/academic/exams" in paths
     assert "/api/v1/academic/exams/{exam_id}/results" in paths
     assert "/api/v1/academic/answer-sheets/{answer_sheet_id}/pages" in paths
     assert "/api/v1/uploads/pages/{page_id}/image" in paths
+    assert "/api/v1/uploads/exam-document" in paths
+    assert "/api/v1/uploads/exams/{exam_id}/documents" in paths
+    assert "/api/v1/uploads/answer-document" in paths
 
 
 def test_ai_and_grading_api_endpoints_work_with_local_test_database():

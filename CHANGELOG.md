@@ -41,3 +41,27 @@
 - Added frontend development proxy, setup documentation, and a PowerShell lint/build verification script.
 - Added API integration tests for page listing, protected image delivery, and storage path traversal protection.
 - Verification: 63 backend pytest tests passed. Frontend npm/lint/build verification is pending on the target Windows machine.
+
+
+## 1.5.0 — Integrated teacher workflow
+
+- Added safe public Teacher self-registration and bootstrap-status endpoint.
+- Added exam-paper and model-answer reference document uploads, listing, and downloads.
+- Added additive SQLite migration for `ExamDocuments` and isolated document storage.
+- Added multi-image and mobile-camera answer uploads plus multi-page PDF answer packet rendering.
+- Extended exam creation to accept an optional exam-paper file.
+- Added the exam files tab and documented structured per-question answer-key setup.
+- Preserved existing Excel/CSV grade exports and approval safeguards.
+
+
+## 1.6.0 — Course catalog and integrated academic workflow
+
+- Added additive SQLite schema migration v3: Courses, CourseStudents, and nullable Exams.CourseId; existing exam and student records are preserved.
+- Added authenticated course CRUD, course-student membership, course detail, and course archive endpoints with audit logging.
+- Linked exams to courses and automatically enrolled current course members when an exam is created; students added later to a course are also enrolled in its linked exams.
+- Added the Arabic RTL Courses workspace with course cards, course metadata, student membership management, linked exam list, and archive action.
+- Updated exam creation to select a course and display its course name; answer-sheet enrollment selection now uses the selected course's database student list.
+- Added course count and course labels to the dashboard overview.
+- Added explicit Admin sign-in, existing-user sign-in, and new-user registration entry modes. Public registration remains Teacher-only.
+- Preserved existing exam document attachments, manual structured question keys, model-answer reference upload, multiple image/camera/PDF answer upload, HTR, human review, Admin approval, and Excel/CSV exports.
+- Verification: 70 backend tests passed; all 13 JavaScript/JSX source files passed syntax parsing. Frontend npm lint/build remains to be run on the target Windows machine because the package registry was unavailable in this environment.

@@ -1,0 +1,3 @@
+
+# PDF answer-sheet rendering
+PyMuPDF>=1.24,<2

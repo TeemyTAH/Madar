@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import io
+import zipfile
 import mimetypes
 import sqlite3
 import time
 import uuid
 from pathlib import Path
+import fitz
+from PIL import Image
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -22,6 +26,30 @@ from backend.app.services.academic_service import ensure_answer_rows
 router = APIRouter(prefix="/uploads", tags=["Uploads"])
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_DOCUMENT_BYTES = 30 * 1024 * 1024
+MAX_PDF_PAGES = 30
+EXAM_DOCUMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".docx", ".txt"}
+
+
+def _ensure_teacher_exam_access(manager, exam_id: int, actor: dict | None) -> None:
+    if not actor or actor.get("RoleName") != "Teacher":
+        return
+    with manager.connection() as conn:
+        row = conn.execute("SELECT CreatedByUserId FROM Exams WHERE ExamId=?", (exam_id,)).fetchone()
+    if row is not None and row["CreatedByUserId"] is not None and int(row["CreatedByUserId"]) != int(actor["UserId"]):
+        raise HTTPException(status_code=403, detail="لا يمكنك الوصول إلى ملفات اختبار تابع لمعلم آخر.")
+
+
+def _ensure_teacher_exam_student_access(manager, exam_student_id: int, actor: dict | None) -> None:
+    if not actor or actor.get("RoleName") != "Teacher":
+        return
+    with manager.connection() as conn:
+        row = conn.execute(
+            "SELECT E.CreatedByUserId FROM ExamStudents ES JOIN Exams E ON E.ExamId=ES.ExamId WHERE ES.ExamStudentId=?",
+            (exam_student_id,),
+        ).fetchone()
+    if row is not None and row["CreatedByUserId"] is not None and int(row["CreatedByUserId"]) != int(actor["UserId"]):
+        raise HTTPException(status_code=403, detail="لا يمكنك رفع أوراق لطالب في اختبار تابع لمعلم آخر.")
 
 
 @router.get("/pages/{page_id}/image")
@@ -35,6 +63,18 @@ def get_answer_page_image(
     manager = getattr(request.app.state, "db_manager", None)
     if manager is None:
         raise HTTPException(status_code=503, detail="Database manager is not initialized")
+    if actor.get("RoleName") == "Teacher":
+        with manager.connection() as conn:
+            owner = conn.execute(
+                """SELECT E.CreatedByUserId FROM AnswerPages P
+                   JOIN AnswerSheets S ON S.AnswerSheetId=P.AnswerSheetId
+                   JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+                   JOIN Exams E ON E.ExamId=ES.ExamId
+                   WHERE P.PageId=?""",
+                (page_id,),
+            ).fetchone()
+        if owner is not None and owner["CreatedByUserId"] is not None and int(owner["CreatedByUserId"]) != int(actor["UserId"]):
+            raise HTTPException(status_code=403, detail="لا يمكنك عرض صورة ورقة تابعة لمعلم آخر.")
 
     column = "OriginalImagePath" if variant == "original" else "PreprocessedImagePath"
     with manager.connection() as conn:
@@ -95,6 +135,7 @@ def upload_answer_page(
     file: UploadFile = File(...),
 ):
     manager = request.app.state.db_manager
+    _ensure_teacher_exam_student_access(manager, exam_student_id, getattr(request.state, "current_user", None))
 
     filename = file.filename or ""
     suffix = Path(filename).suffix.lower()
@@ -369,3 +410,617 @@ def upload_answer_page(
     finally:
         temp_path.unlink(missing_ok=True)
         file.file.close()
+
+
+def auto_extract_exam_questions_if_needed(
+    manager,
+    exam_id: int,
+    actor_user_id: int,
+    htr_engine=None,
+) -> int:
+    """If an exam has 0 questions but has uploaded ExamDocuments, extract and save questions automatically."""
+    from backend.app.schemas.academic import BulkQuestionCreate
+    from backend.app.services.academic_service import AcademicService
+    from backend.app.services.document_parser import build_questions_from_documents, extract_text_from_file
+
+    with manager.connection() as conn:
+        q_count = int(conn.execute("SELECT COUNT(*) FROM Questions WHERE ExamId=?", (exam_id,)).fetchone()[0])
+        if q_count > 0:
+            return 0
+        exam = conn.execute("SELECT ExamId, TotalMarks FROM Exams WHERE ExamId=?", (exam_id,)).fetchone()
+        if exam is None:
+            return 0
+        docs = conn.execute(
+            """SELECT DocumentId, DocumentType, OriginalFilename, StoredPath
+               FROM ExamDocuments WHERE ExamId=? ORDER BY CreatedAt DESC, DocumentId DESC""",
+            (exam_id,),
+        ).fetchall()
+
+    if not docs:
+        return 0
+
+    latest_exam_doc = next((d for d in docs if d["DocumentType"] == "EXAM_PAPER"), None)
+    latest_model_doc = next((d for d in docs if d["DocumentType"] == "MODEL_ANSWER"), None)
+    allowed_root = (manager.storage_dir / "exam_documents").resolve()
+
+    def _read_doc(doc_row) -> str:
+        if doc_row is None:
+            return ""
+        file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
+        try:
+            file_path.relative_to(allowed_root)
+        except ValueError:
+            return ""
+        if not file_path.is_file():
+            return ""
+        text, _ = extract_text_from_file(file_path, htr_engine=htr_engine)
+        return text
+
+    exam_text = _read_doc(latest_exam_doc)
+    model_text = _read_doc(latest_model_doc)
+    raw_questions = build_questions_from_documents(
+        exam_text=exam_text,
+        model_text=model_text,
+        total_marks=float(exam["TotalMarks"]),
+    )
+    if not raw_questions:
+        return 0
+
+    validated = BulkQuestionCreate(questions=raw_questions)
+    result = AcademicService(manager).create_questions_bulk(
+        exam_id,
+        [item.model_dump() for item in validated.questions],
+        actor_user_id,
+    )
+    return int(result["created_count"])
+
+
+def _populate_sheet_from_extracted_text(manager, answer_sheet_id: int, extracted_text: str) -> dict:
+    """Split extracted digital student text by question and persist to QuestionAnswers."""
+    from backend.app.services.document_parser import split_numbered_blocks
+    from backend.app.services.grading_service import GradingService
+
+    numbered = split_numbered_blocks(extracted_text)
+    matched_count = 0
+
+    with manager.connection() as conn:
+        answers = conn.execute(
+            """SELECT QA.AnswerId, QA.QuestionId, QA.IsApproved, Q.QuestionNumber, Q.QuestionType
+               FROM QuestionAnswers QA
+               JOIN Questions Q ON Q.QuestionId=QA.QuestionId
+               WHERE QA.AnswerSheetId=?
+               ORDER BY Q.QuestionNumber""",
+            (answer_sheet_id,),
+        ).fetchall()
+
+        if not answers:
+            return {"matched_answers": 0, "total_questions": 0}
+
+        # Fallback if student did not write question headers
+        if not numbered and extracted_text.strip():
+            if len(answers) == 1:
+                numbered = {int(answers[0]["QuestionNumber"]): extracted_text.strip()}
+            else:
+                paragraphs = [p.strip() for p in extracted_text.split("\n\n") if p.strip()]
+                if len(paragraphs) >= len(answers):
+                    for idx, ans in enumerate(answers):
+                        numbered[int(ans["QuestionNumber"])] = paragraphs[idx]
+                else:
+                    numbered = {int(answers[0]["QuestionNumber"]): extracted_text.strip()}
+
+        for ans in answers:
+            if int(ans["IsApproved"]):
+                continue
+            q_num = int(ans["QuestionNumber"])
+            ans_id = int(ans["AnswerId"])
+            student_text = numbered.get(q_num, "").strip()
+            if not student_text:
+                continue
+            matched_count += 1
+            if ans["QuestionType"] in {"MULTIPLE_CHOICE", "TRUE_FALSE"}:
+                choices = conn.execute(
+                    "SELECT ChoiceId, ChoiceLabel, ChoiceText, IsCorrect FROM QuestionChoices WHERE QuestionId=? ORDER BY SortOrder",
+                    (ans["QuestionId"],),
+                ).fetchall()
+                choice_id = GradingService._match_extracted_choice(student_text, list(choices))
+                conn.execute(
+                    """UPDATE QuestionAnswers
+                       SET ExtractedText=?, EditedText=NULL, SelectedChoiceId=?, OcrConfidence=100,
+                           NeedsOcrReview=?, IsEmptyAnswer=0, UpdatedAt=CURRENT_TIMESTAMP
+                       WHERE AnswerId=? AND IsApproved=0""",
+                    (student_text, choice_id, 1 if choice_id is None else 0, ans_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE QuestionAnswers
+                       SET ExtractedText=?, EditedText=NULL, OcrConfidence=100, NeedsOcrReview=0,
+                           IsEmptyAnswer=0, UpdatedAt=CURRENT_TIMESTAMP
+                       WHERE AnswerId=? AND IsApproved=0""",
+                    (student_text, ans_id),
+                )
+
+        conn.execute(
+            "UPDATE AnswerSheets SET ProcessingStatus='PROCESSED', UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerSheetId=? AND ProcessingStatus='NOT_PROCESSED'",
+            (answer_sheet_id,),
+        )
+
+    return {"matched_answers": matched_count, "total_questions": len(answers)}
+
+
+@router.post("/answer-text-document", status_code=201)
+def upload_student_text_document(
+    request: Request,
+    exam_student_id: int = Form(..., gt=0),
+    auto_grade: bool = Form(default=True),
+    file: UploadFile = File(...),
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    """Upload a student's Word (DOCX), TXT, or digital PDF answer file, extract answers, and optionally auto-grade."""
+    from backend.app.services.document_parser import extract_text_from_file
+    from backend.app.services.grading_service import GradingService
+
+    manager = request.app.state.db_manager
+    _ensure_teacher_exam_student_access(manager, exam_student_id, actor)
+
+    original_name = Path((file.filename or "student-answer").replace("\\", "/")).name[:240]
+    suffix = Path(original_name).suffix.lower()
+    if suffix not in {".docx", ".txt", ".pdf"}:
+        raise HTTPException(status_code=415, detail="يُسمح لملف إجابة الطالب النصي بصيغ DOCX أو TXT أو PDF فقط.")
+
+    payload = file.file.read(MAX_DOCUMENT_BYTES + 1)
+    file.file.close()
+    if not payload:
+        raise HTTPException(status_code=400, detail="الملف المرفوع فارغ.")
+    if len(payload) > MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail="يتجاوز الملف الحد الأقصى 30 MB.")
+
+    student_docs_dir = manager.storage_dir / "student_documents"
+    student_docs_dir.mkdir(parents=True, exist_ok=True)
+    stored_path = student_docs_dir / f"{uuid.uuid4().hex}{suffix}"
+    stored_path.write_bytes(payload)
+
+    try:
+        if suffix == ".docx":
+            try:
+                with zipfile.ZipFile(stored_path) as archive:
+                    names = set(archive.namelist())
+                    if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+                        raise ValueError("Invalid DOCX")
+            except Exception as exc:
+                raise HTTPException(status_code=415, detail="ملف Word (DOCX) غير صالح.") from exc
+        elif suffix == ".pdf":
+            if not payload.startswith(b"%PDF-"):
+                raise HTTPException(status_code=415, detail="ملف PDF غير صالح.")
+
+        htr_engine = getattr(request.app.state, "htr_engine", None)
+        extracted_text, extraction_method = extract_text_from_file(stored_path, htr_engine=htr_engine)
+        if not extracted_text.strip():
+            raise HTTPException(status_code=422, detail="لم يتم العثور على نص مقروء داخل ملف إجابة الطالب.")
+
+        with manager.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            enrollment = conn.execute(
+                "SELECT ExamStudentId, ExamId FROM ExamStudents WHERE ExamStudentId=?",
+                (exam_student_id,),
+            ).fetchone()
+            if enrollment is None:
+                raise HTTPException(status_code=404, detail="الطالب غير مسجل في هذا الاختبار.")
+            exam_id = int(enrollment["ExamId"])
+            sheet = conn.execute(
+                "SELECT AnswerSheetId, ProcessingStatus FROM AnswerSheets WHERE ExamStudentId=?",
+                (exam_student_id,),
+            ).fetchone()
+            if sheet and sheet["ProcessingStatus"] == "FINALLY_APPROVED":
+                raise HTTPException(status_code=409, detail="ورقة إجابة هذا الطالب معتمدة نهائياً ولا يمكن تعديلها.")
+            if sheet:
+                answer_sheet_id = int(sheet["AnswerSheetId"])
+            else:
+                cursor = conn.execute("INSERT INTO AnswerSheets (ExamStudentId) VALUES (?)", (exam_student_id,))
+                answer_sheet_id = int(cursor.lastrowid)
+
+        # Auto-extract questions from uploaded Exam Paper / Model Answer if exam has 0 questions yet.
+        auto_extracted_questions = auto_extract_exam_questions_if_needed(
+            manager, exam_id, int(actor["UserId"]), htr_engine=htr_engine
+        )
+
+        with manager.connection() as conn:
+            ensure_answer_rows(conn, answer_sheet_id)
+            conn.execute(
+                """INSERT INTO AuditLogs (PerformedByUserId, EntityName, EntityId, ActionType, Details)
+                   VALUES (?, 'AnswerSheets', ?, 'STUDENT_DOCUMENT_UPLOADED', ?)""",
+                (int(actor["UserId"]), str(answer_sheet_id), f"{original_name} ({extraction_method})"),
+            )
+
+        mapping = _populate_sheet_from_extracted_text(manager, answer_sheet_id, extracted_text)
+
+        grading_result = None
+        if auto_grade and mapping["total_questions"] > 0:
+            grading_result = GradingService(manager).grade_answer_sheet(
+                answer_sheet_id, htr_service=None, force_ocr=False
+            )
+
+        return {
+            "status": "success",
+            "answer_sheet_id": answer_sheet_id,
+            "exam_id": exam_id,
+            "exam_student_id": exam_student_id,
+            "filename": original_name,
+            "extraction_method": extraction_method,
+            "auto_extracted_questions": auto_extracted_questions,
+            "matched_answers": mapping["matched_answers"],
+            "total_questions": mapping["total_questions"],
+            "grading": grading_result,
+        }
+    except HTTPException:
+        stored_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"تعذر معالجة ملف إجابة الطالب: {exc}") from exc
+
+
+@router.post("/answer-document", status_code=201)
+def upload_answer_document(
+    request: Request,
+    exam_student_id: int = Form(..., gt=0),
+    page_number: int = Form(..., gt=0),
+    file: UploadFile = File(...),
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    """Convert a multi-page PDF answer packet into processed answer-page images."""
+    filename = (file.filename or "").replace("\\", "/")
+    if Path(filename).suffix.lower() != ".pdf":
+        raise HTTPException(status_code=415, detail="Upload a PDF file for this endpoint.")
+    payload = file.file.read(MAX_DOCUMENT_BYTES + 1)
+    file.file.close()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+    if len(payload) > MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail="PDF exceeds the 30 MB upload limit.")
+    if not payload.startswith(b"%PDF-"):
+        raise HTTPException(status_code=415, detail="The uploaded file is not a valid PDF.")
+
+    try:
+        pdf = fitz.open(stream=payload, filetype="pdf")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Unable to read the uploaded PDF.") from exc
+    if pdf.page_count < 1 or pdf.page_count > MAX_PDF_PAGES:
+        pdf.close()
+        raise HTTPException(status_code=422, detail=f"PDF must contain between 1 and {MAX_PDF_PAGES} pages.")
+
+    manager = request.app.state.db_manager
+    results = []
+    digital_text_parts: list[str] = []
+    try:
+        for index, page in enumerate(pdf):
+            page_text = (page.get_text("text") or "").strip()
+            if page_text:
+                digital_text_parts.append(page_text)
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            png_bytes = pixmap.tobytes("png")
+            page_upload = UploadFile(
+                filename=f"answer-page-{page_number + index}.png",
+                file=io.BytesIO(png_bytes),
+            )
+            result = upload_answer_page(
+                request=request,
+                exam_student_id=exam_student_id,
+                page_number=page_number + index,
+                file=page_upload,
+            )
+            results.append(result)
+    except HTTPException as exc:
+        if results:
+            raise HTTPException(
+                status_code=409,
+                detail=f"تم حفظ {len(results)} صفحة قبل تعذر إكمال الملف: {exc.detail}",
+            ) from exc
+        raise
+    finally:
+        pdf.close()
+
+    # If the uploaded PDF had embedded digital text, populate QuestionAnswers automatically.
+    digital_text = "\n".join(digital_text_parts).strip()
+    if results and len(digital_text) >= 10:
+        answer_sheet_id = int(results[0]["answer_sheet_id"])
+        with manager.connection() as conn:
+            exam_row = conn.execute(
+                "SELECT ExamId FROM ExamStudents WHERE ExamStudentId=?", (exam_student_id,)
+            ).fetchone()
+        if exam_row is not None:
+            auto_extract_exam_questions_if_needed(manager, int(exam_row["ExamId"]), int(actor["UserId"]))
+            with manager.connection() as conn:
+                ensure_answer_rows(conn, answer_sheet_id)
+        _populate_sheet_from_extracted_text(manager, answer_sheet_id, digital_text)
+
+    return {
+        "status": "success",
+        "answer_sheet_id": results[0]["answer_sheet_id"] if results else None,
+        "exam_student_id": exam_student_id,
+        "first_page_number": page_number,
+        "pages_processed": len(results),
+        "pages": results,
+    }
+
+
+@router.post("/exam-document", status_code=201)
+def upload_exam_document(
+    request: Request,
+    exam_id: int = Form(..., gt=0),
+    document_type: str = Form(...),
+    file: UploadFile = File(...),
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    """Store an exam paper or model-answer reference document against an exam."""
+    if document_type not in {"EXAM_PAPER", "MODEL_ANSWER"}:
+        raise HTTPException(status_code=422, detail="document_type must be EXAM_PAPER or MODEL_ANSWER.")
+
+    original_name = (file.filename or "uploaded-document").replace("\\", "/")
+    original_name = Path(original_name).name[:240]
+    suffix = Path(original_name).suffix.lower()
+    if suffix not in EXAM_DOCUMENT_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Allowed formats: PDF, DOCX, TXT, PNG, JPG, JPEG, TIFF, BMP, WEBP.")
+
+    manager = request.app.state.db_manager
+    _ensure_teacher_exam_access(manager, exam_id, actor)
+    exam_documents_dir = manager.storage_dir / "exam_documents"
+    exam_documents_dir.mkdir(parents=True, exist_ok=True)
+    stored_name = f"{uuid.uuid4().hex}{suffix}"
+    destination = exam_documents_dir / stored_name
+    size = 0
+
+    try:
+        with destination.open("wb") as output:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_DOCUMENT_BYTES:
+                    raise HTTPException(status_code=413, detail="Document exceeds the 30 MB upload limit.")
+                output.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded document is empty.")
+
+        # Verify the file's actual structure rather than trusting its extension.
+        if suffix == ".pdf":
+            try:
+                with destination.open("rb") as stream:
+                    if stream.read(5) != b"%PDF-":
+                        raise ValueError("Missing PDF signature")
+                with fitz.open(destination) as pdf_document:
+                    if pdf_document.page_count < 1:
+                        raise ValueError("PDF has no pages")
+            except Exception as exc:
+                raise HTTPException(status_code=415, detail="Invalid PDF file.") from exc
+            media_type = "application/pdf"
+        elif suffix == ".docx":
+            try:
+                with zipfile.ZipFile(destination) as archive:
+                    names = set(archive.namelist())
+                    if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+                        raise ValueError("Invalid DOCX structure")
+            except Exception as exc:
+                raise HTTPException(status_code=415, detail="Invalid DOCX file.") from exc
+            media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        elif suffix == ".txt":
+            media_type = "text/plain; charset=utf-8"
+        else:
+            try:
+                with Image.open(destination) as image:
+                    image.verify()
+            except Exception as exc:
+                raise HTTPException(status_code=415, detail="Invalid image file.") from exc
+            media_type = mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+
+        relative_path = destination.relative_to(manager.base_dir).as_posix()
+        with manager.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            exam = conn.execute("SELECT ExamId FROM Exams WHERE ExamId=?", (exam_id,)).fetchone()
+            if exam is None:
+                raise HTTPException(status_code=404, detail="Exam not found.")
+            cursor = conn.execute(
+                """INSERT INTO ExamDocuments
+                   (ExamId, DocumentType, OriginalFilename, StoredPath, MediaType, FileSizeBytes, UploadedByUserId)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (exam_id, document_type, original_name, relative_path, media_type, size, int(actor["UserId"])),
+            )
+            document_id = int(cursor.lastrowid)
+            conn.execute(
+                """INSERT INTO AuditLogs (PerformedByUserId, EntityName, EntityId, ActionType, Details)
+                   VALUES (?, 'Exams', ?, 'EXAM_DOCUMENT_UPLOADED', ?)""",
+                (int(actor["UserId"]), str(exam_id), f"{document_type}: {original_name}"),
+            )
+        return {
+            "document_id": document_id,
+            "exam_id": exam_id,
+            "document_type": document_type,
+            "filename": original_name,
+            "media_type": media_type,
+            "size_bytes": size,
+        }
+    except HTTPException:
+        destination.unlink(missing_ok=True)
+        raise
+    except sqlite3.IntegrityError as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail="Unable to register this exam document.") from exc
+    except Exception as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Unexpected error while saving the exam document.") from exc
+    finally:
+        file.file.close()
+
+
+@router.get("/exams/{exam_id}/documents")
+def list_exam_documents(
+    exam_id: int,
+    request: Request,
+    actor: dict = Depends(require_roles("Admin", "Teacher", "Reviewer")),
+):
+    manager = request.app.state.db_manager
+    _ensure_teacher_exam_access(manager, exam_id, actor)
+    with manager.connection() as conn:
+        exam = conn.execute("SELECT ExamId FROM Exams WHERE ExamId=?", (exam_id,)).fetchone()
+        if exam is None:
+            raise HTTPException(status_code=404, detail="Exam not found.")
+        rows = conn.execute(
+            """SELECT DocumentId, ExamId, DocumentType, OriginalFilename, MediaType,
+                      FileSizeBytes, UploadedByUserId, CreatedAt
+               FROM ExamDocuments WHERE ExamId=? ORDER BY CreatedAt DESC, DocumentId DESC""",
+            (exam_id,),
+        ).fetchall()
+    return {"items": [dict(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/exam-documents/{document_id}")
+def get_exam_document(
+    document_id: int,
+    request: Request,
+    actor: dict = Depends(require_roles("Admin", "Teacher", "Reviewer")),
+):
+    manager = request.app.state.db_manager
+    with manager.connection() as conn:
+        row = conn.execute(
+            "SELECT ExamId, OriginalFilename, StoredPath, MediaType FROM ExamDocuments WHERE DocumentId=?",
+            (document_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Exam document not found.")
+    _ensure_teacher_exam_access(manager, int(row["ExamId"]), actor)
+    path = (manager.base_dir / str(row["StoredPath"])).resolve()
+    allowed_root = (manager.storage_dir / "exam_documents").resolve()
+    try:
+        path.relative_to(allowed_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Stored document path is outside the allowed directory.") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Stored exam document is missing.")
+    inline = row["MediaType"] in {"application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff", "image/bmp", "text/plain; charset=utf-8"}
+    return FileResponse(
+        path,
+        media_type=str(row["MediaType"]),
+        filename=str(row["OriginalFilename"]),
+        content_disposition_type="inline" if inline else "attachment",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.delete("/exam-documents/{document_id}")
+def delete_exam_document(
+    document_id: int,
+    request: Request,
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    manager = request.app.state.db_manager
+    with manager.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT DocumentId, ExamId, DocumentType, OriginalFilename, StoredPath FROM ExamDocuments WHERE DocumentId=?",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Exam document not found.")
+        _ensure_teacher_exam_access(manager, int(row["ExamId"]), actor)
+        conn.execute("DELETE FROM ExamDocuments WHERE DocumentId=?", (document_id,))
+        conn.execute(
+            """INSERT INTO AuditLogs (PerformedByUserId, EntityName, EntityId, ActionType, Details)
+               VALUES (?, 'Exams', ?, 'EXAM_DOCUMENT_DELETED', ?)""",
+            (int(actor["UserId"]), str(row["ExamId"]), f"{row['DocumentType']}: {row['OriginalFilename']}"),
+        )
+    try:
+        stored = (manager.base_dir / str(row["StoredPath"])).resolve()
+        stored.relative_to((manager.storage_dir / "exam_documents").resolve())
+        stored.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    return {"deleted": True, "document_id": document_id}
+
+
+@router.post("/exams/{exam_id}/extract-questions")
+def extract_exam_questions(
+    exam_id: int,
+    request: Request,
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    """Parse uploaded EXAM_PAPER and MODEL_ANSWER documents into structured question drafts."""
+    from backend.app.services.document_parser import build_questions_from_documents, extract_text_from_file
+
+    manager = request.app.state.db_manager
+    _ensure_teacher_exam_access(manager, exam_id, actor)
+    with manager.connection() as conn:
+        exam = conn.execute(
+            """SELECT E.ExamId, E.TotalMarks,
+                      (SELECT COALESCE(SUM(Q.MaxMarks), 0) FROM Questions Q WHERE Q.ExamId=E.ExamId) AS AllocatedMarks,
+                      (SELECT COALESCE(MAX(Q.QuestionNumber), 0) FROM Questions Q WHERE Q.ExamId=E.ExamId) AS MaxQuestionNumber
+               FROM Exams E WHERE E.ExamId=?""",
+            (exam_id,),
+        ).fetchone()
+        if exam is None:
+            raise HTTPException(status_code=404, detail="Exam not found.")
+        docs = conn.execute(
+            """SELECT DocumentId, DocumentType, OriginalFilename, StoredPath, MediaType
+               FROM ExamDocuments WHERE ExamId=? ORDER BY CreatedAt DESC, DocumentId DESC""",
+            (exam_id,),
+        ).fetchall()
+
+    if not docs:
+        raise HTTPException(status_code=422, detail="ارفع ورقة الاختبار أو نموذج الإجابة أولاً ثم أعد المحاولة.")
+
+    latest_exam_doc = next((d for d in docs if d["DocumentType"] == "EXAM_PAPER"), None)
+    latest_model_doc = next((d for d in docs if d["DocumentType"] == "MODEL_ANSWER"), None)
+
+    htr_engine = getattr(request.app.state, "htr_engine", None)
+    if htr_engine is None:
+        try:
+            from ai_engine.htr.engine import ArabicHTREngine
+            htr_engine = ArabicHTREngine()
+            request.app.state.htr_engine = htr_engine
+        except Exception:
+            htr_engine = None
+
+    allowed_root = (manager.storage_dir / "exam_documents").resolve()
+
+    def _safe_extract(doc_row) -> tuple[str, str]:
+        if doc_row is None:
+            return "", "none"
+        file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
+        try:
+            file_path.relative_to(allowed_root)
+        except ValueError:
+            return "", "invalid_path"
+        if not file_path.is_file():
+            return "", "missing_file"
+        return extract_text_from_file(file_path, htr_engine=htr_engine)
+
+    exam_text, exam_method = _safe_extract(latest_exam_doc)
+    model_text, model_method = _safe_extract(latest_model_doc)
+
+    remaining_marks = max(0.0, float(exam["TotalMarks"]) - float(exam["AllocatedMarks"] or 0))
+    budget_marks = remaining_marks if remaining_marks > 0 else float(exam["TotalMarks"])
+    start_num = int(exam["MaxQuestionNumber"] or 0) + 1
+
+    questions = build_questions_from_documents(
+        exam_text=exam_text,
+        model_text=model_text,
+        total_marks=budget_marks,
+        start_question_number=start_num,
+    )
+    # Offset question numbers if exam already has questions with overlapping numbers
+    if start_num > 1 and questions:
+        for idx, q in enumerate(questions):
+            q["question_number"] = start_num + idx
+
+    return {
+        "exam_id": exam_id,
+        "exam_document": latest_exam_doc["OriginalFilename"] if latest_exam_doc else None,
+        "model_document": latest_model_doc["OriginalFilename"] if latest_model_doc else None,
+        "exam_extraction_method": exam_method,
+        "model_extraction_method": model_method,
+        "exam_text": exam_text,
+        "model_text": model_text,
+        "remaining_marks": round(remaining_marks, 2),
+        "questions": questions,
+        "count": len(questions),
+    }
+

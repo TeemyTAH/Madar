@@ -18,13 +18,22 @@ function errorMessage(payload, fallback) {
   return fallback
 }
 
+const PUBLIC_AUTH_PATHS = new Set([
+  '/auth/login',
+  '/auth/register',
+  '/auth/bootstrap-admin',
+  '/auth/bootstrap-status',
+])
+
 export async function api(path, options = {}) {
   const { method = 'GET', body, headers = {}, signal } = options
   const requestHeaders = new Headers(headers)
   requestHeaders.set('Accept', 'application/json')
 
   const token = getToken()
-  if (token) requestHeaders.set('Authorization', `Bearer ${token}`)
+  if (token && !PUBLIC_AUTH_PATHS.has(path)) {
+    requestHeaders.set('Authorization', `Bearer ${token}`)
+  }
 
   let requestBody = body
   if (body !== undefined && !(body instanceof FormData) && !(body instanceof Blob)) {
@@ -50,7 +59,7 @@ export async function api(path, options = {}) {
     ? await response.json().catch(() => ({}))
     : await response.text().catch(() => '')
 
-  if (response.status === 401 && path !== '/auth/login' && path !== '/auth/bootstrap-admin') {
+  if (response.status === 401 && !['/auth/login', '/auth/register', '/auth/bootstrap-admin', '/auth/bootstrap-status'].includes(path)) {
     setToken(null)
     window.dispatchEvent(new CustomEvent('madar:unauthorized'))
   }

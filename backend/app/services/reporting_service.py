@@ -60,12 +60,12 @@ class ReportingService:
 
     def _exam_row(self, conn: sqlite3.Connection, exam_id: int) -> dict[str, Any]:
         row = conn.execute(
-            """SELECT E.ExamId, E.Title, E.SubjectName, E.ExamDate, E.TotalMarks,
-                      E.CreatedAt, E.CreatedByUserId,
+            """SELECT E.ExamId, E.Title, E.SubjectName, E.CourseId, C.CourseCode, C.CourseName,
+                      E.ExamDate, E.TotalMarks, E.CreatedAt, E.CreatedByUserId,
                       (SELECT COUNT(*) FROM Questions Q WHERE Q.ExamId=E.ExamId) AS QuestionCount,
                       (SELECT COALESCE(SUM(Q.MaxMarks), 0) FROM Questions Q WHERE Q.ExamId=E.ExamId) AS AllocatedQuestionMarks,
                       (SELECT COUNT(*) FROM ExamStudents ES WHERE ES.ExamId=E.ExamId) AS EnrolledCount
-               FROM Exams E WHERE E.ExamId=?""",
+               FROM Exams E LEFT JOIN Courses C ON C.CourseId=E.CourseId WHERE E.ExamId=?""",
             (exam_id,),
         ).fetchone()
         if row is None:
@@ -287,7 +287,7 @@ class ReportingService:
             "score_policy": "Only students with an approved score for every configured question are included in final score statistics. Provisional scores are excluded.",
         }
 
-    def get_student_report(self, student_id: int) -> dict[str, Any]:
+    def get_student_report(self, student_id: int, *, owner_user_id: int | None = None) -> dict[str, Any]:
         with self.manager.connection() as conn:
             conn.execute("BEGIN")
             student_row = conn.execute(
@@ -306,9 +306,9 @@ class ReportingService:
                    FROM ExamStudents ES
                    JOIN Exams E ON E.ExamId=ES.ExamId
                    LEFT JOIN AnswerSheets S ON S.ExamStudentId=ES.ExamStudentId
-                   WHERE ES.StudentId=?
+                   WHERE ES.StudentId=? AND (? IS NULL OR E.CreatedByUserId=? OR E.CreatedByUserId IS NULL)
                    ORDER BY COALESCE(E.ExamDate,E.CreatedAt) DESC, E.ExamId DESC""",
-                (student_id,),
+                (student_id, owner_user_id, owner_user_id),
             ).fetchall()
 
         exams: list[dict[str, Any]] = []
@@ -418,39 +418,86 @@ class ReportingService:
             "score_policy": "Performance percentages include only student results with every question finally approved. Provisional scores are excluded.",
         }
 
-    def get_overview(self) -> dict[str, Any]:
+    def get_overview(self, *, owner_user_id: int | None = None) -> dict[str, Any]:
         with self.manager.connection() as conn:
             conn.execute("BEGIN")
-            counts = conn.execute(
-                """SELECT
-                    (SELECT COUNT(*) FROM Students) AS Students,
-                    (SELECT COUNT(*) FROM Exams) AS Exams,
-                    (SELECT COUNT(*) FROM Users WHERE IsActive=1 AND RoleName='Teacher') AS ActiveTeachers,
-                    (SELECT COUNT(*) FROM ExamStudents) AS Enrollments,
-                    (SELECT COUNT(*) FROM AnswerSheets) AS AnswerSheets,
-                    (SELECT COUNT(*) FROM AnswerPages) AS AnswerPages,
-                    (SELECT COUNT(*) FROM QuestionAnswers) AS AnswerRecords,
-                    (SELECT COUNT(*) FROM QuestionAnswers WHERE IsApproved=1) AS ApprovedAnswers,
-                    (SELECT COUNT(*) FROM QuestionAnswers WHERE IsApproved=0 AND NeedsOcrReview=1) AS PendingOcrReview,
-                    (SELECT COUNT(*) FROM QuestionAnswers WHERE IsApproved=0 AND NeedsGradingReview=1) AS PendingGradingReview,
-                    (SELECT COUNT(*) FROM AnswerSheets S WHERE EXISTS (
-                        SELECT 1 FROM ExamStudents ES JOIN Questions Q ON Q.ExamId=ES.ExamId
-                        WHERE ES.ExamStudentId=S.ExamStudentId
-                    ) AND NOT EXISTS (
-                        SELECT 1 FROM ExamStudents ES JOIN Questions Q ON Q.ExamId=ES.ExamId
-                        WHERE ES.ExamStudentId=S.ExamStudentId AND NOT EXISTS (
-                            SELECT 1 FROM QuestionAnswers QA WHERE QA.AnswerSheetId=S.AnswerSheetId AND QA.QuestionId=Q.QuestionId AND QA.IsApproved=1
-                        )
-                    )) AS FullyApprovedSheets,
-                    (SELECT COUNT(*) FROM AIProcessingRuns WHERE Status='FAILED') AS FailedAiRuns"""
-            ).fetchone()
-            recent = conn.execute(
-                """SELECT E.ExamId, E.Title, E.SubjectName, E.ExamDate,
-                          (SELECT COUNT(*) FROM ExamStudents ES WHERE ES.ExamId=E.ExamId) AS EnrolledCount,
-                          (SELECT COUNT(*) FROM ExamStudents ES JOIN AnswerSheets S ON S.ExamStudentId=ES.ExamStudentId
-                             WHERE ES.ExamId=E.ExamId) AS AnswerSheetCount
-                   FROM Exams E ORDER BY COALESCE(E.ExamDate,E.CreatedAt) DESC, E.ExamId DESC LIMIT 5"""
-            ).fetchall()
+            if owner_user_id is None:
+                counts = conn.execute(
+                    """SELECT
+                        (SELECT COUNT(*) FROM Students) AS Students,
+                        (SELECT COUNT(*) FROM Courses WHERE IsActive=1) AS Courses,
+                        (SELECT COUNT(*) FROM Exams) AS Exams,
+                        (SELECT COUNT(*) FROM Users WHERE IsActive=1 AND RoleName='Teacher') AS ActiveTeachers,
+                        (SELECT COUNT(*) FROM ExamStudents) AS Enrollments,
+                        (SELECT COUNT(*) FROM AnswerSheets) AS AnswerSheets,
+                        (SELECT COUNT(*) FROM AnswerPages) AS AnswerPages,
+                        (SELECT COUNT(*) FROM QuestionAnswers) AS AnswerRecords,
+                        (SELECT COUNT(*) FROM QuestionAnswers WHERE IsApproved=1) AS ApprovedAnswers,
+                        (SELECT COUNT(*) FROM QuestionAnswers WHERE IsApproved=0 AND NeedsOcrReview=1) AS PendingOcrReview,
+                        (SELECT COUNT(*) FROM QuestionAnswers WHERE IsApproved=0 AND NeedsGradingReview=1) AS PendingGradingReview,
+                        (SELECT COUNT(*) FROM AnswerSheets S WHERE EXISTS (
+                            SELECT 1 FROM ExamStudents ES JOIN Questions Q ON Q.ExamId=ES.ExamId
+                            WHERE ES.ExamStudentId=S.ExamStudentId
+                        ) AND NOT EXISTS (
+                            SELECT 1 FROM ExamStudents ES JOIN Questions Q ON Q.ExamId=ES.ExamId
+                            WHERE ES.ExamStudentId=S.ExamStudentId AND NOT EXISTS (
+                                SELECT 1 FROM QuestionAnswers QA WHERE QA.AnswerSheetId=S.AnswerSheetId AND QA.QuestionId=Q.QuestionId AND QA.IsApproved=1
+                            )
+                        )) AS FullyApprovedSheets,
+                        (SELECT COUNT(*) FROM AIProcessingRuns WHERE Status='FAILED') AS FailedAiRuns"""
+                ).fetchone()
+                recent = conn.execute(
+                    """SELECT E.ExamId, E.Title, E.SubjectName, C.CourseName, C.CourseCode, E.ExamDate,
+                              U.FullName AS CreatedByFullName,
+                              (SELECT COUNT(*) FROM ExamStudents ES WHERE ES.ExamId=E.ExamId) AS EnrolledCount,
+                              (SELECT COUNT(*) FROM ExamStudents ES JOIN AnswerSheets S ON S.ExamStudentId=ES.ExamStudentId
+                                 WHERE ES.ExamId=E.ExamId) AS AnswerSheetCount
+                       FROM Exams E
+                       LEFT JOIN Courses C ON C.CourseId=E.CourseId
+                       LEFT JOIN Users U ON U.UserId=E.CreatedByUserId
+                       ORDER BY COALESCE(E.ExamDate,E.CreatedAt) DESC, E.ExamId DESC LIMIT 5"""
+                ).fetchall()
+            else:
+                counts = conn.execute(
+                    """SELECT
+                        (SELECT COUNT(*) FROM Students S WHERE S.CreatedByUserId=?
+                            OR EXISTS (SELECT 1 FROM CourseStudents CS JOIN Courses C ON C.CourseId=CS.CourseId WHERE CS.StudentId=S.StudentId AND C.CreatedByUserId=?)
+                            OR EXISTS (SELECT 1 FROM ExamStudents ES JOIN Exams E ON E.ExamId=ES.ExamId WHERE ES.StudentId=S.StudentId AND E.CreatedByUserId=?)) AS Students,
+                        (SELECT COUNT(*) FROM Courses WHERE IsActive=1 AND CreatedByUserId=?) AS Courses,
+                        (SELECT COUNT(*) FROM Exams WHERE CreatedByUserId=?) AS Exams,
+                        1 AS ActiveTeachers,
+                        (SELECT COUNT(*) FROM ExamStudents ES JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=?) AS Enrollments,
+                        (SELECT COUNT(*) FROM AnswerSheets S JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=?) AS AnswerSheets,
+                        (SELECT COUNT(*) FROM AnswerPages P JOIN AnswerSheets S ON S.AnswerSheetId=P.AnswerSheetId JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=?) AS AnswerPages,
+                        (SELECT COUNT(*) FROM QuestionAnswers QA JOIN AnswerSheets S ON S.AnswerSheetId=QA.AnswerSheetId JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=?) AS AnswerRecords,
+                        (SELECT COUNT(*) FROM QuestionAnswers QA JOIN AnswerSheets S ON S.AnswerSheetId=QA.AnswerSheetId JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=? AND QA.IsApproved=1) AS ApprovedAnswers,
+                        (SELECT COUNT(*) FROM QuestionAnswers QA JOIN AnswerSheets S ON S.AnswerSheetId=QA.AnswerSheetId JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=? AND QA.IsApproved=0 AND QA.NeedsOcrReview=1) AS PendingOcrReview,
+                        (SELECT COUNT(*) FROM QuestionAnswers QA JOIN AnswerSheets S ON S.AnswerSheetId=QA.AnswerSheetId JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=? AND QA.IsApproved=0 AND QA.NeedsGradingReview=1) AS PendingGradingReview,
+                        (SELECT COUNT(*) FROM AnswerSheets S JOIN ExamStudents ES0 ON ES0.ExamStudentId=S.ExamStudentId JOIN Exams E0 ON E0.ExamId=ES0.ExamId WHERE E0.CreatedByUserId=? AND EXISTS (
+                            SELECT 1 FROM ExamStudents ES JOIN Questions Q ON Q.ExamId=ES.ExamId
+                            WHERE ES.ExamStudentId=S.ExamStudentId
+                        ) AND NOT EXISTS (
+                            SELECT 1 FROM ExamStudents ES JOIN Questions Q ON Q.ExamId=ES.ExamId
+                            WHERE ES.ExamStudentId=S.ExamStudentId AND NOT EXISTS (
+                                SELECT 1 FROM QuestionAnswers QA WHERE QA.AnswerSheetId=S.AnswerSheetId AND QA.QuestionId=Q.QuestionId AND QA.IsApproved=1
+                            )
+                        )) AS FullyApprovedSheets,
+                        (SELECT COUNT(*) FROM AIProcessingRuns R JOIN AnswerSheets S ON S.AnswerSheetId=R.AnswerSheetId JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId JOIN Exams E ON E.ExamId=ES.ExamId WHERE E.CreatedByUserId=? AND R.Status='FAILED') AS FailedAiRuns""",
+                    (owner_user_id,) * 14,
+                ).fetchone()
+                recent = conn.execute(
+                    """SELECT E.ExamId, E.Title, E.SubjectName, C.CourseName, C.CourseCode, E.ExamDate,
+                              U.FullName AS CreatedByFullName,
+                              (SELECT COUNT(*) FROM ExamStudents ES WHERE ES.ExamId=E.ExamId) AS EnrolledCount,
+                              (SELECT COUNT(*) FROM ExamStudents ES JOIN AnswerSheets S ON S.ExamStudentId=ES.ExamStudentId
+                                 WHERE ES.ExamId=E.ExamId) AS AnswerSheetCount
+                       FROM Exams E
+                       LEFT JOIN Courses C ON C.CourseId=E.CourseId
+                       LEFT JOIN Users U ON U.UserId=E.CreatedByUserId
+                       WHERE E.CreatedByUserId=?
+                       ORDER BY COALESCE(E.ExamDate,E.CreatedAt) DESC, E.ExamId DESC LIMIT 5""",
+                    (owner_user_id,),
+                ).fetchall()
         return {"summary": dict(counts), "recent_exams": [dict(row) for row in recent]}
 
     @staticmethod
@@ -671,6 +718,7 @@ class ReportingService:
             ("مراجعات التصحيح المعلقة", summary_metrics["grading_review_pending"]),
             ("عمليات ذكاء اصطناعي فاشلة", summary_metrics["failed_ai_runs"]),
             ("تاريخ إنشاء التقرير (UTC)", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")),
+            ("المقرر", f"{exam.get('CourseCode') or ''} — {exam.get('CourseName') or 'اختبار مستقل'}"),
             ("سياسة الدرجات", "الدرجات المعتمدة نهائياً فقط؛ لا تُصدّر الدرجات المقترحة أو المعدلة غير المعتمدة."),
         ]
         for pair in summary_data:

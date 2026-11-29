@@ -11,6 +11,76 @@ class AcademicPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CourseCreate(AcademicPayload):
+    course_code: str = Field(min_length=2, max_length=40)
+    course_name: str = Field(min_length=2, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+    academic_year: str | None = Field(default=None, max_length=40)
+    semester: str | None = Field(default=None, max_length=40)
+
+    @field_validator("course_code", "course_name")
+    @classmethod
+    def strip_course_required(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Course code and name cannot be blank")
+        return value
+
+    @field_validator("description", "academic_year", "semester")
+    @classmethod
+    def strip_course_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+
+class CourseUpdate(AcademicPayload):
+    course_code: str | None = Field(default=None, min_length=2, max_length=40)
+    course_name: str | None = Field(default=None, min_length=2, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+    academic_year: str | None = Field(default=None, max_length=40)
+    semester: str | None = Field(default=None, max_length=40)
+    is_active: bool | None = None
+
+    @field_validator("course_code", "course_name")
+    @classmethod
+    def strip_course_update_required(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("Course values cannot be blank")
+        return value
+
+    @field_validator("description", "academic_year", "semester")
+    @classmethod
+    def strip_course_update_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @model_validator(mode="after")
+    def require_course_change(self):
+        if not self.model_fields_set:
+            raise ValueError("At least one course field must be provided")
+        return self
+
+
+class CourseStudentBatch(AcademicPayload):
+    student_ids: list[int] = Field(min_length=1, max_length=500)
+
+    @field_validator("student_ids")
+    @classmethod
+    def unique_student_ids(cls, value: list[int]) -> list[int]:
+        if any(item <= 0 for item in value):
+            raise ValueError("Student IDs must be positive")
+        if len(value) != len(set(value)):
+            raise ValueError("Student IDs must be unique")
+        return value
+
+
 class StudentCreate(AcademicPayload):
     academic_id: str = Field(min_length=1, max_length=80)
     full_name: str = Field(min_length=2, max_length=200)
@@ -49,7 +119,8 @@ class StudentUpdate(AcademicPayload):
 
 class ExamCreate(AcademicPayload):
     title: str = Field(min_length=2, max_length=200)
-    subject_name: str = Field(min_length=2, max_length=120)
+    subject_name: str = Field(min_length=2, max_length=200)
+    course_id: int | None = Field(default=None, gt=0)
     exam_date: str | None = Field(default=None, max_length=40)
     total_marks: float = Field(gt=0, le=100000)
 
@@ -82,7 +153,8 @@ class ExamCreate(AcademicPayload):
 
 class ExamUpdate(AcademicPayload):
     title: str | None = Field(default=None, min_length=2, max_length=200)
-    subject_name: str | None = Field(default=None, min_length=2, max_length=120)
+    subject_name: str | None = Field(default=None, min_length=2, max_length=200)
+    course_id: int | None = Field(default=None, gt=0)
     exam_date: str | None = Field(default=None, max_length=40)
     total_marks: float | None = Field(default=None, gt=0, le=100000)
 
@@ -322,3 +394,35 @@ class ScoreApproval(AcademicPayload):
         if not value:
             raise ValueError("Approval note cannot be blank")
         return value
+
+
+class BulkQuestionCreate(AcademicPayload):
+    questions: list[QuestionCreate] = Field(min_length=1, max_length=200)
+
+
+class BatchTeacherReview(AcademicPayload):
+    teacher_justification: str = Field(min_length=3, max_length=4000)
+    teacher_notes: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("teacher_justification", "teacher_notes")
+    @classmethod
+    def strip_batch_teacher_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("Text cannot be blank")
+        return value
+
+
+class BatchApproval(AcademicPayload):
+    approval_note: str = Field(min_length=3, max_length=4000)
+
+    @field_validator("approval_note")
+    @classmethod
+    def strip_batch_approval_note(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Approval note cannot be blank")
+        return value
+
