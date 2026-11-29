@@ -1,4 +1,7 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '')
+const DEFAULT_API_BASE = import.meta.env.PROD
+  ? 'https://madar2-production.up.railway.app/api/v1'
+  : '/api/v1'
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE).replace(/\/+$/, '')
 const TOKEN_KEY = 'madar_access_token'
 
 export function getToken() {
