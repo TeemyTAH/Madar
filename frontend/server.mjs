@@ -1,8 +1,13 @@
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 
 const distDirectory = resolve(process.cwd(), 'dist')
+const apiOrigin = new URL(process.env.MADAR_API_ORIGIN || 'https://madar2-production.up.railway.app')
+if (!['http:', 'https:'].includes(apiOrigin.protocol)) {
+  throw new Error('MADAR_API_ORIGIN must use http or https')
+}
 const contentTypes = {
   '.css': 'text/css; charset=utf-8',
   '.gif': 'image/gif',
@@ -74,17 +79,46 @@ async function readBuiltFile(pathname) {
 }
 
 const server = createServer(async (request, response) => {
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    response.writeHead(405, { Allow: 'GET, HEAD' })
-    response.end()
-    return
-  }
-
   let pathname
   try {
     pathname = decodeURIComponent(new URL(request.url || '/', 'http://localhost').pathname)
   } catch {
     response.writeHead(400)
+    response.end()
+    return
+  }
+
+  // Forward API traffic to FastAPI before the static server handles methods.
+  if (pathname === '/health' || pathname === '/api/v1' || pathname.startsWith('/api/v1/')) {
+    const upstreamUrl = new URL(request.url || '/', apiOrigin)
+    const transport = upstreamUrl.protocol === 'https:' ? httpsRequest : httpRequest
+    const headers = { ...request.headers, host: upstreamUrl.host }
+    const upstreamRequest = transport(upstreamUrl, { method: request.method, headers }, (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode || 502, upstreamResponse.headers)
+      upstreamResponse.pipe(response)
+    })
+
+    upstreamRequest.on('error', (error) => {
+      console.error('Madar API proxy failed: ' + error.message)
+      if (!response.headersSent) {
+        const body = Buffer.from(JSON.stringify({ detail: 'Madar API is temporarily unavailable' }))
+        response.writeHead(502, {
+          'Content-Length': body.length,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        })
+        response.end(body)
+      } else {
+        response.destroy(error)
+      }
+    })
+
+    request.pipe(upstreamRequest)
+    return
+  }
+
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    response.writeHead(405, { Allow: 'GET, HEAD' })
     response.end()
     return
   }
