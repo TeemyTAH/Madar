@@ -245,12 +245,13 @@ class ImageProcessor:
                 "Skew exceeds the safe automatic correction limit."
             )
 
-        # Lightweight denoising and contrast enhancement.
-        denoised = cv2.medianBlur(gray, 3)
+        # Edge-preserving denoising that preserves small Arabic dots (ن، ت، ث، ي، ب، ج، ق)
+        # instead of medianBlur, followed by gentle illumination normalization.
+        denoised = cv2.bilateralFilter(gray, d=5, sigmaColor=20, sigmaSpace=20)
 
         clahe = cv2.createCLAHE(
-            clipLimit=2.0,
-            tileGridSize=(8, 8),
+            clipLimit=1.4,
+            tileGridSize=(16, 16),
         )
 
         enhanced = clahe.apply(denoised)

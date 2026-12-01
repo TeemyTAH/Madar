@@ -462,4 +462,135 @@ def test_arabic_word_exam_model_and_student_docx_auto_grading(tmp_path: Path):
         assert all((a["ExtractedText"] or "").strip() for a in answers)
         assert all((a["SuggestedScore"] or 0) > 6.0 for a in answers)
 
+        # Verify question grade editing works smoothly both DOWN (10 -> 5) and UP (5 -> 15)
+        # even after auto-grading has populated unapproved rubric evaluations!
+        q1_id = q_list[0]["QuestionId"]
+        down = client.patch(f"/api/v1/academic/questions/{q1_id}", headers=t_h, json={"max_marks": 5})
+        assert down.status_code == 200, down.text
+        assert down.json()["MaxMarks"] == 5
+        assert round(sum(c["AllocatedMarks"] for c in down.json()["rubric_criteria"]), 2) == 5.0
+
+        up = client.patch(f"/api/v1/academic/questions/{q1_id}", headers=t_h, json={"max_marks": 15})
+        assert up.status_code == 200, up.text
+        assert up.json()["MaxMarks"] == 15
+        assert round(sum(c["AllocatedMarks"] for c in up.json()["rubric_criteria"]), 2) == 15.0
+
+        # Verify exam total_marks update works with exact integer values like 40 and 100
+        upd_exam = client.patch(f"/api/v1/academic/exams/{exam_id}", headers=t_h, json={"total_marks": 40})
+        assert upd_exam.status_code == 200, upd_exam.text
+        assert upd_exam.json()["TotalMarks"] == 40
+
+
+def test_multi_image_batch_uploads_and_enhanced_extraction(tmp_path: Path):
+    import zipfile
+    from backend.app.services.document_parser import build_questions_from_documents, extract_text_from_file
+
+    client, _ = _make_app(tmp_path)
+    with client:
+        teacher = client.post("/api/v1/auth/register", json={
+            "username": "batch_teacher", "full_name": "أ. نورة", "password": "BatchTeacher#2026"
+        }).json()
+        t_h = _auth_header(teacher["access_token"])
+
+        exam = client.post("/api/v1/academic/exams", headers=t_h, json={
+            "title": "اختبار متعدد الصور", "subject_name": "العلوم", "total_marks": 100
+        }).json()
+        exam_id = exam["ExamId"]
+
+        student = client.post("/api/v1/academic/students", headers=t_h, json={
+            "academic_id": "2026-901", "full_name": "منى علي"
+        }).json()
+        client.post(f"/api/v1/academic/exams/{exam_id}/enrollments", headers=t_h, json={
+            "student_ids": [student["StudentId"]]
+        })
+        exam_student_id = client.get(f"/api/v1/academic/exams/{exam_id}/enrollments", headers=t_h).json()[0]["ExamStudentId"]
+
+        def _png_bytes(seed: int) -> bytes:
+            img = Image.new("RGB", (950, 1200), "white")
+            draw = ImageDraw.Draw(img)
+            draw.line((80, 180 + seed * 30, 860, 180 + seed * 30), fill="black", width=5)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+
+        # 1. Multi-image upload for EXAM_PAPER merges into one ordered multi-page PDF
+        exam_batch = client.post(
+            "/api/v1/uploads/exam-documents",
+            headers=t_h,
+            data={"exam_id": str(exam_id), "document_type": "EXAM_PAPER"},
+            files=[
+                ("files", ("exam_p1.png", _png_bytes(1), "image/png")),
+                ("files", ("exam_p2.png", _png_bytes(2), "image/png")),
+            ],
+        )
+        assert exam_batch.status_code == 201, exam_batch.text
+        assert exam_batch.json()["files_merged"] == 2
+        assert exam_batch.json()["media_type"] == "application/pdf"
+
+        # 2. Multi-image batch upload for student answer pages (3 at once, then 2 more -> auto pages 4 & 5)
+        batch1 = client.post(
+            "/api/v1/uploads/answer-pages-batch",
+            headers=t_h,
+            data={"exam_student_id": str(exam_student_id), "start_page_number": "1"},
+            files=[
+                ("files", ("p1.png", _png_bytes(1), "image/png")),
+                ("files", ("p2.png", _png_bytes(2), "image/png")),
+                ("files", ("p3.png", _png_bytes(3), "image/png")),
+            ],
+        )
+        assert batch1.status_code == 201, batch1.text
+        assert batch1.json()["pages_processed"] == 3
+
+        batch2 = client.post(
+            "/api/v1/uploads/answer-pages-batch",
+            headers=t_h,
+            data={"exam_student_id": str(exam_student_id), "start_page_number": "1"},
+            files=[
+                ("files", ("p4.png", _png_bytes(4), "image/png")),
+                ("files", ("p5.png", _png_bytes(5), "image/png")),
+            ],
+        )
+        assert batch2.status_code == 201, batch2.text
+        assert batch2.json()["pages_processed"] == 2
+        assert [p["page_number"] for p in batch2.json()["pages"]] == [4, 5]
+
+    # 3. Verify DOCX auto-numbered lists, inline choices, bidi marks, and sectioned exams
+    docx_path = tmp_path / "auto_numbered.docx"
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>')
+        zf.writestr(
+            "word/numbering.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>'
+            '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+            '</w:numbering>',
+        )
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+            '<w:r><w:t>\u200fما عاصمة المملكة العربية السعودية؟ (5 درجات)</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>أ) القاهرة   ب) الرياض   ج) عمّان   د) دمشق</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+            '<w:r><w:t>الشمس نجم مضيء بذاته. (درجتان)</w:t></w:r></w:p>'
+            '</w:body></w:document>',
+        )
+    extracted_exam_text, method = extract_text_from_file(docx_path)
+    assert method == "docx_xml"
+    parsed = build_questions_from_documents(
+        exam_text=extracted_exam_text,
+        model_text="\u200f1- ب\n2- ص",
+        total_marks=40,
+    )
+    assert len(parsed) == 2
+    assert parsed[0]["question_type"] == "MULTIPLE_CHOICE"
+    assert len(parsed[0]["choices"]) == 4
+    assert [c["choice_label"] for c in parsed[0]["choices"] if c["is_correct"]] == ["B"]
+    assert parsed[0]["max_marks"] == 5.0
+    assert parsed[1]["question_type"] == "TRUE_FALSE"
+    assert parsed[1]["max_marks"] == 2.0
+
+
 

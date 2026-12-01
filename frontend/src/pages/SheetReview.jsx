@@ -150,20 +150,39 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
   const [regions, setRegions] = useState([])
   const [regionOpen, setRegionOpen] = useState(false)
   const [busy, setBusy] = useState('')
+  const [savedFeedback, setSavedFeedback] = useState(null)
   const [adjustOpen, setAdjustOpen] = useState(false)
   const [score, setScore] = useState(answer.AdjustedScore ?? answer.SuggestedScore ?? '')
-  const [justification, setJustification] = useState('')
-  const [notes, setNotes] = useState('')
+  const [justification, setJustification] = useState(answer.TeacherJustification || 'تعديل الدرجة بعد مراجعة المعلم')
+  const [notes, setNotes] = useState(answer.TeacherNotes || '')
   const [approvalOpen, setApprovalOpen] = useState(false)
-  const [approvalScore, setApprovalScore] = useState('')
-  const [approvalNote, setApprovalNote] = useState('')
+  const [approvalScore, setApprovalScore] = useState(answer.AdjustedScore ?? answer.SuggestedScore ?? '')
+  const [approvalNote, setApprovalNote] = useState('تمت المراجعة والاعتماد النهائي')
   const [error, setError] = useState('')
+  const savedTimerRef = useRef(null)
 
   const objective = ['MULTIPLE_CHOICE', 'TRUE_FALSE'].includes(answer.QuestionType)
   const approved = Boolean(answer.IsApproved)
   const canEdit = ['Admin', 'Teacher'].includes(user.role_name) && !approved
   const canAdjust = user.role_name === 'Teacher' && !approved
   const canApprove = user.role_name === 'Admin' && !approved
+
+  const savedText = answer.EditedText ?? answer.ExtractedText ?? ''
+  const savedChoiceId = answer.SelectedChoiceId ? String(answer.SelectedChoiceId) : ''
+  const isResponseDirty = (
+    Boolean(isEmpty) !== Boolean(answer.IsEmptyAnswer)
+    || (objective ? choiceId !== savedChoiceId : text !== savedText)
+  )
+
+  const flashSaved = (key, message) => {
+    setSavedFeedback({ key, message })
+    if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current)
+    savedTimerRef.current = window.setTimeout(() => setSavedFeedback(null), 4000)
+  }
+
+  useEffect(() => () => {
+    if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current)
+  }, [])
 
   const loadRegions = useCallback(async () => {
     try {
@@ -177,6 +196,9 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
     setChoiceId(answer.SelectedChoiceId ? String(answer.SelectedChoiceId) : '')
     setIsEmpty(Boolean(answer.IsEmptyAnswer))
     setScore(answer.AdjustedScore ?? answer.SuggestedScore ?? '')
+    setJustification(answer.TeacherJustification || 'تعديل الدرجة بعد مراجعة المعلم')
+    setNotes(answer.TeacherNotes || '')
+    setApprovalScore(answer.AdjustedScore ?? answer.SuggestedScore ?? '')
   }, [answer])
 
   useEffect(() => { loadRegions() }, [loadRegions])
@@ -185,7 +207,10 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
     setBusy(key); setError('')
     try {
       await operation()
-      if (successText) notify(successText, 'success')
+      if (successText) {
+        notify(successText, 'success')
+        flashSaved(key, successText)
+      }
       await refresh()
     } catch (err) { setError(err.message) }
     finally { setBusy('') }
@@ -204,37 +229,65 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
     if (objective) body.selected_choice_id = isEmpty || !choiceId ? null : Number(choiceId)
     else body.edited_text = isEmpty ? null : text
     await api(`/academic/answers/${answer.AnswerId}/response`, { method: 'PATCH', body })
-  }, 'تم حفظ إجابة الطالب.')
+  }, '✓ تم حفظ إجابة الطالب بنجاح.')
 
   const recognize = () => run('ocr', async () => {
     if (!regions.length) throw new Error('اربط صفحة أو منطقة الإجابة أولاً قبل تشغيل التعرف على الكتابة.')
     await api(`/ai/answers/${answer.AnswerId}/recognize`, { method: 'POST' })
-  }, 'انتهى التعرف على الكتابة. راجع النص المستخرج.')
+  }, '✓ انتهى التعرف على الكتابة. راجع النص المستخرج.')
 
   const evaluate = () => run('grade', async () => {
     await api(`/grading/answers/${answer.AnswerId}/evaluate`, { method: 'POST' })
-  }, 'تم تصحيح الإجابة وإنشاء اقتراح الدرجة.')
+  }, '✓ تم تصحيح الإجابة وتحديث الدرجة المقترحة.')
 
   const adjust = (event) => {
     event.preventDefault()
+    const numericScore = Number(score)
+    if (score === '' || Number.isNaN(numericScore) || numericScore < 0 || numericScore > Number(answer.MaxMarks)) {
+      setError(`يرجى إدخال درجة صحيحة بين 0 و ${formatNumber(answer.MaxMarks)}.`)
+      return
+    }
+    const cleanReason = (justification || '').trim() || 'تعديل الدرجة بعد مراجعة المعلم'
     run('adjust', async () => {
       await api(`/academic/answers/${answer.AnswerId}/grade`, {
         method: 'PATCH',
-        body: { adjusted_score: Number(score), teacher_justification: justification, teacher_notes: notes || null },
+        body: { adjusted_score: numericScore, teacher_justification: cleanReason, teacher_notes: notes || null },
       })
       setAdjustOpen(false)
-    }, 'تم حفظ مراجعة المعلم للدرجة بانتظار الاعتماد النهائي.')
+    }, `✓ تم حفظ تعديل الدرجة بنجاح: ${formatNumber(numericScore)} / ${formatNumber(answer.MaxMarks)}`)
   }
 
   const approve = (event) => {
     event.preventDefault()
+    const hasScore = approvalScore !== '' && approvalScore !== null && approvalScore !== undefined
+    const numericScore = hasScore ? Number(approvalScore) : null
+    if (hasScore && (Number.isNaN(numericScore) || numericScore < 0 || numericScore > Number(answer.MaxMarks))) {
+      setError(`يرجى إدخال درجة معتمدة صحيحة بين 0 و ${formatNumber(answer.MaxMarks)}.`)
+      return
+    }
+    const cleanNote = (approvalNote || '').trim() || 'تمت المراجعة والاعتماد النهائي'
     run('approve', async () => {
       await api(`/academic/answers/${answer.AnswerId}/approve`, {
         method: 'POST',
-        body: { approved_score: approvalScore === '' ? null : Number(approvalScore), approval_note: approvalNote },
+        body: { approved_score: numericScore, approval_note: cleanNote },
       })
       setApprovalOpen(false)
-    }, 'تم اعتماد درجة الإجابة نهائياً.')
+    }, `✓ تم حفظ واعتماد الدرجة النهائية بنجاح${numericScore !== null ? `: ${formatNumber(numericScore)} / ${formatNumber(answer.MaxMarks)}` : '.'}`)
+  }
+
+  const openAdjustForm = () => {
+    setError('')
+    setScore(answer.AdjustedScore ?? answer.SuggestedScore ?? '')
+    setJustification(answer.TeacherJustification || 'تعديل الدرجة بعد مراجعة المعلم')
+    setNotes(answer.TeacherNotes || '')
+    setAdjustOpen((prev) => !prev)
+  }
+
+  const openApproveForm = () => {
+    setError('')
+    setApprovalScore(answer.AdjustedScore ?? answer.SuggestedScore ?? '')
+    setApprovalNote('تمت المراجعة والاعتماد النهائي')
+    setApprovalOpen((prev) => !prev)
   }
 
   const modelRef = modelKeySummary(answer, question)
@@ -255,6 +308,7 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
 
       {modelRef && <div className="model-answer-ref">{modelRef}</div>}
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
+      {savedFeedback && <div className="inline-saved-banner">{savedFeedback.message}</div>}
 
       {objective ? (
         <Field label="إجابة الطالب المحددة">
@@ -281,6 +335,7 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
       <div className="answer-controls">
         <label className="check-line"><input type="checkbox" checked={isEmpty} disabled={!canEdit} onChange={(e) => setIsEmpty(e.target.checked)} /> إجابة فارغة / غير مقروءة</label>
         <div className="inline-actions">
+          {isResponseDirty && canEdit && <span className="dirty-badge">تعديلات غير محفوظة</span>}
           <span className="region-count">
             المناطق: {regions.length ? regions.map((region) => {
               const page = pages.find((item) => Number(item.PageId) === Number(region.PageId))
@@ -294,50 +349,73 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
             }) : 'تلقائي'}
           </span>
           {canEdit && pages.length > 0 && <Button size="sm" variant="secondary" onClick={() => setRegionOpen(true)}>＋ ربط منطقة</Button>}
-          {canEdit && <Button size="sm" variant="secondary" onClick={saveResponse} disabled={busy !== ''}>{busy === 'save' ? 'حفظ...' : 'حفظ الإجابة'}</Button>}
+          {canEdit && (
+            <Button
+              size="sm"
+              variant={savedFeedback?.key === 'save' ? 'success' : isResponseDirty ? 'primary' : 'secondary'}
+              onClick={saveResponse}
+              disabled={busy !== ''}
+            >
+              {busy === 'save' ? 'جارٍ الحفظ...' : savedFeedback?.key === 'save' ? '✓ تم الحفظ' : 'حفظ الإجابة'}
+            </Button>
+          )}
         </div>
       </div>
 
       <div className="score-summary">
         <div><span>اقتراح التصحيح الآلي</span><strong>{answer.SuggestedScore === null ? '—' : `${formatNumber(answer.SuggestedScore)} / ${formatNumber(answer.MaxMarks)}`}</strong></div>
-        <div><span>درجة المعلم</span><strong>{answer.AdjustedScore === null ? '—' : `${formatNumber(answer.AdjustedScore)} / ${formatNumber(answer.MaxMarks)}`}</strong></div>
+        <div><span>درجة المعلم</span><strong className={answer.AdjustedScore !== null ? 'text-success' : ''}>{answer.AdjustedScore === null ? '—' : `${formatNumber(answer.AdjustedScore)} / ${formatNumber(answer.MaxMarks)}`}</strong></div>
         <div><span>الدرجة المعتمدة</span><strong className={approved ? 'text-success' : ''}>{answer.ApprovedScore === null ? '—' : `${formatNumber(answer.ApprovedScore)} / ${formatNumber(answer.MaxMarks)}`}</strong></div>
       </div>
       {answer.SuggestedJustification && <div className="evaluation-note"><strong>تفسير التصحيح:</strong> {answer.SuggestedJustification}</div>}
       {answer.TeacherJustification && <div className="evaluation-note"><strong>مبرر مراجعة المعلم:</strong> {answer.TeacherJustification}</div>}
-      {canApprove && Boolean(answer.NeedsGradingReview) && answer.AdjustedScore === null && <div className="evaluation-note">هذه الإجابة تتطلب مراجعة المعلم أولاً قبل اعتمادها نهائياً (أو يمكنك إدخال درجة معتمدة مباشرة في نموذج الاعتماد).</div>}
+      {canApprove && Boolean(answer.NeedsGradingReview) && answer.AdjustedScore === null && <div className="evaluation-note">يمكنك تعديل الدرجة مباشرة في نموذج «تعديل واعتماد الدرجة» أدناه، أو انتظار مراجعة المعلم أولاً.</div>}
 
       {!approved && (
         <div className="answer-actions">
           {canEdit && pages.length > 0 && <Button size="sm" variant="secondary" onClick={() => setRegionOpen(true)}>تحديد المنطقة</Button>}
           {canEdit && pages.length > 0 && <Button size="sm" variant="secondary" onClick={recognize} disabled={busy !== '' || !regions.length}>{busy === 'ocr' ? 'جارٍ التعرف...' : 'تشغيل HTR'}</Button>}
           {canEdit && <Button size="sm" variant="secondary" onClick={evaluate} disabled={busy !== ''}>{busy === 'grade' ? 'جارٍ التصحيح...' : '⚡ تصحيح الإجابة'}</Button>}
-          {canAdjust && <Button size="sm" onClick={() => setAdjustOpen(!adjustOpen)}>مراجعة المعلم</Button>}
-          {canApprove && <Button size="sm" variant="success" onClick={() => setApprovalOpen(!approvalOpen)}>اعتماد نهائي</Button>}
+          {canAdjust && <Button size="sm" variant={savedFeedback?.key === 'adjust' ? 'success' : 'primary'} onClick={openAdjustForm}>{savedFeedback?.key === 'adjust' ? '✓ تم حفظ الدرجة' : '✎ تعديل الدرجة'}</Button>}
+          {canApprove && <Button size="sm" variant="success" onClick={openApproveForm}>✎ تعديل واعتماد الدرجة</Button>}
         </div>
       )}
 
       {adjustOpen && canAdjust && (
         <form className="inline-review-form" onSubmit={adjust}>
-          <h4>مراجعة وتعديل الدرجة بواسطة المعلم</h4>
+          <h4>تعديل وحفظ الدرجة بواسطة المعلم</h4>
           <div className="form-row">
-            <Field label={`الدرجة (من ${answer.MaxMarks})`}><input required type="number" min="0" max={answer.MaxMarks} step="0.25" value={score} onChange={(e) => setScore(e.target.value)} /></Field>
-            <Field label="مبرر المراجعة"><input required minLength="3" value={justification} onChange={(e) => setJustification(e.target.value)} placeholder="سبب اعتماد أو تعديل الدرجة..." /></Field>
+            <Field label={`الدرجة الجديدة (من 0 إلى ${formatNumber(answer.MaxMarks)})`}>
+              <input required type="number" min="0" max={answer.MaxMarks} step="any" value={score} onChange={(e) => setScore(e.target.value)} placeholder="أدخل الدرجة..." />
+            </Field>
+            <Field label="مبرر التعديل / المراجعة">
+              <input required minLength="3" value={justification} onChange={(e) => setJustification(e.target.value)} placeholder="سبب اعتماد أو تعديل الدرجة..." />
+            </Field>
           </div>
           <Field label="ملاحظات إضافية"><textarea rows="2" value={notes} onChange={(e) => setNotes(e.target.value)} /></Field>
-          <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setAdjustOpen(false)}>إلغاء</Button><Button type="submit" disabled={busy !== ''}>حفظ مراجعة المعلم</Button></div>
+          <div className="form-actions">
+            <Button type="button" variant="secondary" onClick={() => setAdjustOpen(false)}>إلغاء</Button>
+            <Button type="submit" disabled={busy !== ''}>{busy === 'adjust' ? 'جارٍ حفظ الدرجة...' : '✓ حفظ تعديل الدرجة'}</Button>
+          </div>
         </form>
       )}
 
       {approvalOpen && canApprove && (
         <form className="inline-review-form approval-form" onSubmit={approve}>
-          <h4>اعتماد الدرجة النهائية بواسطة المسؤول</h4>
-          <p>اترك الدرجة فارغة لاعتماد الدرجة المعدلة أو المقترحة الجاهزة، أو أدخل الدرجة المعتمدة مباشرة.</p>
+          <h4>تعديل واعتماد الدرجة النهائية بواسطة المسؤول</h4>
+          <p>عدّل الدرجة أدناه إذا رغبت، ثم اضغط «تأكيد وحفظ الاعتماد» لحفظها كدرجة نهائية معتمدة.</p>
           <div className="form-row">
-            <Field label="الدرجة المعتمدة (اختياري)"><input type="number" min="0" max={answer.MaxMarks} step="0.25" value={approvalScore} onChange={(e) => setApprovalScore(e.target.value)} placeholder="استخدم الدرجة المتاحة" /></Field>
-            <Field label="ملاحظة الاعتماد"><input required minLength="3" value={approvalNote} onChange={(e) => setApprovalNote(e.target.value)} placeholder="ملاحظة الاعتماد..." /></Field>
+            <Field label={`الدرجة المعتمدة (من 0 إلى ${formatNumber(answer.MaxMarks)})`}>
+              <input type="number" min="0" max={answer.MaxMarks} step="any" value={approvalScore} onChange={(e) => setApprovalScore(e.target.value)} placeholder="أدخل الدرجة المعتمدة" />
+            </Field>
+            <Field label="ملاحظة الاعتماد">
+              <input required minLength="3" value={approvalNote} onChange={(e) => setApprovalNote(e.target.value)} placeholder="ملاحظة الاعتماد..." />
+            </Field>
           </div>
-          <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setApprovalOpen(false)}>إلغاء</Button><Button type="submit" variant="success" disabled={busy !== ''}>تأكيد الاعتماد النهائي</Button></div>
+          <div className="form-actions">
+            <Button type="button" variant="secondary" onClick={() => setApprovalOpen(false)}>إلغاء</Button>
+            <Button type="submit" variant="success" disabled={busy !== ''}>{busy === 'approve' ? 'جارٍ الاعتماد والحفظ...' : '✓ تأكيد وحفظ الاعتماد'}</Button>
+          </div>
         </form>
       )}
 

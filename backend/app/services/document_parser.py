@@ -13,6 +13,7 @@ from PIL import Image
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _ARABIC_DIACRITICS = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED]")
+_BIDI_AND_INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 
 _ORDINAL_MAP = {
     "الاول": 1, "الأول": 1, "اول": 1, "أول": 1, "الاولى": 1, "الأولى": 1,
@@ -38,26 +39,39 @@ _ARABIC_CHOICE_TO_LATIN = {
     "و": "F", "f": "F",
 }
 
-_TRUE_TOKENS = {"صح", "صواب", "صحيح", "صحيحة", "صحيحه", "نعم", "true", "t", "✓", "✔"}
-_FALSE_TOKENS = {"خطا", "خطأ", "غلط", "خاطئ", "خاطئة", "خاطئه", "لا", "false", "f", "✗", "✘", "×"}
+_TRUE_TOKENS = {"صح", "ص", "صواب", "صحيح", "صحيحة", "صحيحه", "نعم", "true", "t", "✓", "✔"}
+_FALSE_TOKENS = {"خطا", "خطأ", "خ", "غلط", "خاطئ", "خاطئة", "خاطئه", "لا", "false", "f", "✗", "✘", "×"}
 
-# Tier 1: Explicit question headings like "السؤال الأول:", "إجابة السؤال الثاني:", "س1:", "Q1:"
+# Tier 1: Explicit question headings like "السؤال الأول:", "إجابة السؤال الثاني:", "س1:", "ج1:", "Q1:"
 _MAJOR_QUESTION_RE = re.compile(
-    rf"^\s*(?:(?:إجابة|اجابة|جواب|حل|نموذج\s+إجابة|نموذج\s+اجابة)\s+)?"
-    rf"(?:(?:السؤال|سؤال|س|Question|Q)\s*(?:({_ORDINAL_PATTERN})|([0-9]{{1,3}})))\s*[:\-\.\)\u060C]*\s*(.*)$",
+    rf"^\s*(?:(?:إجابة|اجابة|اجابه|جواب|حل|نموذج\s+إجابة|نموذج\s+اجابة)\s+)?"
+    rf"(?:(?:السؤال|السوال|سؤال|سوال|س|جواب|ج|Question|Q)\s*[-:/]?\s*(?:({_ORDINAL_PATTERN})|([0-9]{{1,3}})))\s*[:\-\.\)/\u060C]*\s*(.*)$",
     re.IGNORECASE,
 )
 
-# Tier 2: Plain numbered list like "1.", "1-", "1)", "(1)"
+# Tier 2: Plain numbered list like "1.", "1-", "1)", "(1)", "[1]", "1/"
 _NUMBERED_QUESTION_RE = re.compile(
-    r"^\s*\(?\s*([0-9]{1,3})\s*[\)\.\-:\u060C]\s*(.*)$"
+    r"^\s*[\(\[]?\s*([0-9]{1,3})\s*[\)\]\.\-:/\u060C]\s*(.*)$"
+)
+
+# Section instruction header that wraps numbered sub-questions (not a single essay question)
+_SECTION_INSTRUCTION_RE = re.compile(
+    r"(?:اختر\s+الإجابة|اختر\s+الاجابة|اختيار\s+من\s+متعدد|ضع\s+علامة\s+صح|صح\s+أو\s+خطأ|صح\s+ام\s+خطأ|"
+    r"أكمل\s+الفراغ|اكمل\s+الفراغ|أجب\s+عن\s+الأسئلة|اجب\s+عن\s+الاسئلة|صل\s+من\s+العمود|"
+    r"choose\s+the\s+correct|multiple\s+choice|true\s+or\s+false|fill\s+in\s+the\s+blank)",
+    re.IGNORECASE,
 )
 
 # Sub-item inside an essay answer, e.g., "1) تعريف تشكيل المعادن"
-_SUBITEM_RE = re.compile(r"^\s*\(?\s*([0-9]{1,2})\s*[\)\.\-:]\s+(.+)$")
+_SUBITEM_RE = re.compile(r"^\s*[\(\[]?\s*([0-9]{1,2})\s*[\)\]\.\-:/]\s+(.+)$")
 
 _CHOICE_RE = re.compile(
-    r"^\s*[\(\[]?\s*([أإآابجدهوA-Fa-f])\s*[\)\.\-\]:]\s+(.+?)\s*$"
+    r"^\s*[\(\[]?\s*([أإآابجدهوA-Fa-f]|هـ)\s*[\)\.\-\]:/]\s+(.+?)\s*$"
+)
+
+# Inline multiple choices on one line, e.g. "أ) القاهرة   ب) الرياض   ج) عمان   د) دمشق"
+_INLINE_CHOICE_SPLIT_RE = re.compile(
+    r"(?:^|\s{2,}|\t|\s+)(?=[\(\[]?(?:[أإآابجدهوA-Fa-f]|هـ)[\)\.\-\]:/]\s+)"
 )
 
 _INLINE_ANSWER_RE = re.compile(
@@ -67,14 +81,24 @@ _INLINE_ANSWER_RE = re.compile(
 )
 
 _MARKS_RE = re.compile(
-    r"[\(\[]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:درجة|درجات|درجه|علامة|علامات|نقطة|نقاط|marks?|pts?|points?)\s*[\)\]]",
+    r"(?:[\(\[]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:درجة|درجات|درجه|علامة|علامات|نقطة|نقاط|marks?|pts?|points?)?\s*[\)\]]"
+    r"|(?:الدرجة|الدرجات|درجة\s*السؤال)\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?)"
+    r"|[-–—]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:درجة|درجات|درجه|علامة|علامات|marks?)"
+    r"|[\(\[]\s*(درجتان|درجتين|درجة\s*واحدة|نصف\s*درجة)\s*[\)\]])",
     re.IGNORECASE,
 )
+
+_WORD_MARKS = {
+    "درجتان": 2.0,
+    "درجتين": 2.0,
+    "درجة واحدة": 1.0,
+    "نصف درجة": 0.5,
+}
 
 # Lines that are purely dotted/dashed writing placeholders or document footers
 _DOTTED_LINE_RE = re.compile(r"^[\s\.\-_…—–=•*]{6,}$")
 _FOOTER_STOP_RE = re.compile(
-    r"^\s*(?:انتهت\s+الأسئلة|انتهى\s+الاختبار|ملخص\s+توزيع\s+الدرجات|توزيع\s+الدرجات|"
+    r"^\s*(?:انتهت\s+الأسئلة|انتهت\s+الاسئلة|انتهى\s+الاختبار|ملخص\s+توزيع\s+الدرجات|توزيع\s+الدرجات|"
     r"تنبيه\s+علمي|ملاحظة\s+ختامية|مع\s+تمنياتنا|بالتوفيق|End\s+of\s+Exam)",
     re.IGNORECASE,
 )
@@ -84,8 +108,19 @@ def normalize_digits(text: str) -> str:
     return str(text or "").translate(_ARABIC_DIGITS)
 
 
+def clean_extracted_text(text: str) -> str:
+    """Normalize PDF/DOCX Unicode presentation forms (NFKC), digits, and strip invisible bidi marks."""
+    if not text:
+        return ""
+    value = unicodedata.normalize("NFKC", str(text))
+    value = _BIDI_AND_INVISIBLE.sub("", value)
+    value = value.replace("\u00a0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    value = normalize_digits(value)
+    return value
+
+
 def normalize_simple(text: str) -> str:
-    value = unicodedata.normalize("NFC", normalize_digits(text)).strip()
+    value = clean_extracted_text(text).strip()
     value = _ARABIC_DIACRITICS.sub("", value).replace("ـ", "")
     value = value.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه"}))
     value = re.sub(r"\s+", " ", value)
@@ -103,19 +138,19 @@ def extract_text_from_file(path: Path, htr_engine: Any | None = None) -> tuple[s
         raw = path.read_bytes()
         for encoding in ("utf-8-sig", "utf-8", "cp1256", "latin-1"):
             try:
-                return raw.decode(encoding).strip(), "text_file"
+                return clean_extracted_text(raw.decode(encoding)).strip(), "text_file"
             except UnicodeDecodeError:
                 continue
-        return raw.decode("utf-8", errors="ignore").strip(), "text_file"
+        return clean_extracted_text(raw.decode("utf-8", errors="ignore")).strip(), "text_file"
 
     if suffix == ".docx":
-        return _extract_docx_text(path), "docx_xml"
+        return clean_extracted_text(_extract_docx_text(path)).strip(), "docx_xml"
 
     if suffix == ".pdf":
         parts: list[str] = []
         with fitz.open(path) as pdf:
             for page in pdf:
-                text = (page.get_text("text") or "").strip()
+                text = clean_extracted_text(page.get_text("text") or "").strip()
                 if text:
                     parts.append(text)
             combined = "\n".join(parts).strip()
@@ -124,10 +159,10 @@ def extract_text_from_file(path: Path, htr_engine: Any | None = None) -> tuple[s
             if htr_engine is not None:
                 ocr_parts: list[str] = []
                 for page in pdf:
-                    pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                    pixmap = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
                     image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
                     result = htr_engine.recognize_page(image)
-                    page_text = str(result.get("text") or "").strip()
+                    page_text = clean_extracted_text(str(result.get("text") or "")).strip()
                     if page_text:
                         ocr_parts.append(page_text)
                 return "\n".join(ocr_parts).strip(), "pdf_htr"
@@ -137,38 +172,129 @@ def extract_text_from_file(path: Path, htr_engine: Any | None = None) -> tuple[s
         if htr_engine is None:
             return "", "image_no_htr"
         result = htr_engine.recognize_page(path)
-        return str(result.get("text") or "").strip(), "image_htr"
+        return clean_extracted_text(str(result.get("text") or "")).strip(), "image_htr"
 
     return "", "unsupported"
 
 
+_DOCX_ARABIC_LETTERS = ["أ", "ب", "ج", "د", "هـ", "و"]
+_DOCX_LATIN_UPPER = ["A", "B", "C", "D", "E", "F"]
+_DOCX_LATIN_LOWER = ["a", "b", "c", "d", "e", "f"]
+
+
+def _parse_docx_numbering_formats(archive: zipfile.ZipFile, ns: dict[str, str]) -> dict[tuple[str, str], str]:
+    """Read word/numbering.xml to map (numId, ilvl) -> Word numFmt (decimal, bullet, arabicAlpha, etc.)."""
+    if "word/numbering.xml" not in archive.namelist():
+        return {}
+    try:
+        root = ET.fromstring(archive.read("word/numbering.xml"))
+    except Exception:
+        return {}
+    abstract_fmts: dict[tuple[str, str], str] = {}
+    for abstract in root.findall("w:abstractNum", ns):
+        abs_id = abstract.attrib.get(f"{{{ns['w']}}}abstractNumId")
+        if abs_id is None:
+            continue
+        for lvl in abstract.findall("w:lvl", ns):
+            ilvl = lvl.attrib.get(f"{{{ns['w']}}}ilvl", "0")
+            fmt_el = lvl.find("w:numFmt", ns)
+            fmt = fmt_el.attrib.get(f"{{{ns['w']}}}val", "decimal") if fmt_el is not None else "decimal"
+            abstract_fmts[(abs_id, ilvl)] = fmt
+
+    num_fmts: dict[tuple[str, str], str] = {}
+    for num_el in root.findall("w:num", ns):
+        num_id = num_el.attrib.get(f"{{{ns['w']}}}numId")
+        abs_ref = num_el.find("w:abstractNumId", ns)
+        if num_id is None or abs_ref is None:
+            continue
+        abs_id = abs_ref.attrib.get(f"{{{ns['w']}}}val")
+        for (a_id, ilvl), fmt in abstract_fmts.items():
+            if a_id == abs_id:
+                num_fmts[(num_id, ilvl)] = fmt
+    return num_fmts
+
+
 def _extract_docx_text(path: Path) -> str:
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    w_ns = ns["w"]
     lines: list[str] = []
     with zipfile.ZipFile(path) as archive:
         xml_bytes = archive.read("word/document.xml")
+        num_fmts = _parse_docx_numbering_formats(archive, ns)
     root = ET.fromstring(xml_bytes)
     body = root.find("w:body", ns)
     if body is None:
         return ""
-    for child in body:
-        tag = child.tag.split("}")[-1]
-        if tag == "p":
-            text = "".join(node.text or "" for node in child.findall(".//w:t", ns)).strip()
-            if text:
-                lines.append(text)
-        elif tag == "tbl":
-            for row in child.findall(".//w:tr", ns):
-                cells = []
-                for cell in row.findall("./w:tc", ns):
-                    cell_text = " ".join(
-                        "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
-                        for p in cell.findall(".//w:p", ns)
-                    ).strip()
-                    if cell_text:
-                        cells.append(cell_text)
-                if cells:
-                    lines.append(" : ".join(cells))
+
+    list_counters: dict[tuple[str, str], int] = {}
+
+    def _paragraph_text(p_el: ET.Element) -> str:
+        raw_text = "".join(node.text or "" for node in p_el.findall(".//w:t", ns)).strip()
+        if not raw_text:
+            return ""
+        # Reconstruct Word automatic numbering (<w:numPr>) if the text doesn't already start with a number/letter
+        num_pr = p_el.find("./w:pPr/w:numPr", ns)
+        if num_pr is not None:
+            num_id_el = num_pr.find("w:numId", ns)
+            ilvl_el = num_pr.find("w:ilvl", ns)
+            num_id = num_id_el.attrib.get(f"{{{w_ns}}}val") if num_id_el is not None else None
+            ilvl = ilvl_el.attrib.get(f"{{{w_ns}}}val", "0") if ilvl_el is not None else "0"
+            if num_id and num_id != "0":
+                fmt = num_fmts.get((num_id, ilvl), "decimal")
+                if fmt != "bullet":
+                    # Reset deeper levels whenever a parent level increments
+                    for key in list(list_counters.keys()):
+                        if key[0] == num_id and int(key[1]) > int(ilvl):
+                            list_counters[key] = 0
+                    counter = list_counters.get((num_id, ilvl), 0) + 1
+                    list_counters[(num_id, ilvl)] = counter
+                    already_prefixed = bool(
+                        _MAJOR_QUESTION_RE.match(raw_text)
+                        or _NUMBERED_QUESTION_RE.match(raw_text)
+                        or _CHOICE_RE.match(raw_text)
+                    )
+                    if not already_prefixed:
+                        if "arabic" in fmt.lower() or (int(ilvl) >= 1 and fmt in {"lowerLetter", "upperLetter"}):
+                            if fmt == "upperLetter" and counter <= len(_DOCX_LATIN_UPPER):
+                                return f"{_DOCX_LATIN_UPPER[counter - 1]}) {raw_text}"
+                            if fmt == "lowerLetter" and counter <= len(_DOCX_LATIN_LOWER):
+                                return f"{_DOCX_LATIN_LOWER[counter - 1]}) {raw_text}"
+                            if counter <= len(_DOCX_ARABIC_LETTERS):
+                                return f"{_DOCX_ARABIC_LETTERS[counter - 1]}) {raw_text}"
+                        elif fmt in {"decimal", "arabicIndic"}:
+                            return f"{counter}. {raw_text}"
+        return raw_text
+
+    def _walk_container(container: ET.Element) -> None:
+        for child in container:
+            tag = child.tag.split("}")[-1]
+            if tag == "p":
+                text = _paragraph_text(child)
+                if text:
+                    lines.append(text)
+                # Also inspect any text boxes nested inside the paragraph
+                for txbx in child.findall(".//w:txbxContent", ns):
+                    _walk_container(txbx)
+            elif tag == "tbl":
+                for row in child.findall("./w:tr", ns):
+                    cells = []
+                    for cell in row.findall("./w:tc", ns):
+                        cell_parts = []
+                        for p in cell.findall("./w:p", ns):
+                            pt = _paragraph_text(p)
+                            if pt:
+                                cell_parts.append(pt)
+                        cell_text = " ".join(cell_parts).strip()
+                        if cell_text:
+                            cells.append(cell_text)
+                    if cells:
+                        lines.append(" : ".join(cells))
+            elif tag == "sdt":
+                sdt_content = child.find("w:sdtContent", ns)
+                if sdt_content is not None:
+                    _walk_container(sdt_content)
+
+    _walk_container(body)
     return "\n".join(lines).strip()
 
 
@@ -187,13 +313,122 @@ def _clean_block_lines(lines: list[str]) -> list[str]:
     return cleaned
 
 
+def _split_inline_choices(line: str) -> list[str]:
+    """Split a line containing multiple choices like 'أ) الرياض   ب) جدة   ج) الدمام' into separate lines."""
+    parts = [p.strip() for p in _INLINE_CHOICE_SPLIT_RE.split(line) if p and p.strip()]
+    if len(parts) >= 2 and sum(1 for p in parts if _CHOICE_RE.match(p)) >= 2:
+        return parts
+    return [line]
+
+
+def _extract_marks_from_text(text: str) -> tuple[float | None, str]:
+    marks_match = _MARKS_RE.search(text)
+    if not marks_match:
+        return None, text
+    candidate: float | None = None
+    for idx in (1, 2, 3):
+        val = marks_match.group(idx)
+        if val is not None:
+            try:
+                num = float(val)
+                if 0 < num <= 1000:
+                    candidate = num
+            except ValueError:
+                pass
+            break
+    if candidate is None and marks_match.group(4):
+        key = re.sub(r"\s+", " ", marks_match.group(4).strip())
+        candidate = _WORD_MARKS.get(key)
+    if candidate is None:
+        return None, text
+    cleaned = (text[: marks_match.start()] + " " + text[marks_match.end():]).strip()
+    return candidate, cleaned
+
+
+def _expand_section_blocks(blocks: dict[int, list[str]]) -> dict[int, str]:
+    """Expand major blocks that are section headers wrapping numbered sub-questions
+    (e.g. 'السؤال الأول: اختر الإجابة الصحيحة' containing '1. ... أ) ... 2. ... أ) ...'),
+    while keeping normal essay questions and their sub-point rubric answers intact.
+    """
+    expanded: dict[int, str] = {}
+    next_seq = 1
+    did_expand = False
+
+    for num in sorted(blocks.keys()):
+        lines = _clean_block_lines(blocks[num])
+        if not lines:
+            continue
+        header_line = lines[0]
+        is_section_instruction = bool(_SECTION_INSTRUCTION_RE.search(header_line))
+        sub_starts = [i for i, ln in enumerate(lines) if _NUMBERED_QUESTION_RE.match(ln)]
+        has_choices_inside = any(
+            _CHOICE_RE.match(part)
+            for ln in lines
+            for part in _split_inline_choices(ln)
+        )
+        # Only expand if the header is clearly a section instruction AND has >=2 numbered sub-items
+        # (or has choices under multiple numbered items). Essay model answers like "إجابة السؤال الأول"
+        # do NOT match _SECTION_INSTRUCTION_RE and stay grouped cleanly!
+        if is_section_instruction and len(sub_starts) >= 2:
+            did_expand = True
+            section_marks, _ = _extract_marks_from_text(header_line)
+            sub_items: list[list[str]] = []
+            current_sub: list[str] | None = None
+            for ln in lines[1:]:
+                m = _NUMBERED_QUESTION_RE.match(ln)
+                if m:
+                    if current_sub:
+                        sub_items.append(current_sub)
+                    rest = (m.group(2) or "").strip()
+                    current_sub = [rest] if rest else []
+                elif current_sub is not None:
+                    current_sub.append(ln)
+            if current_sub:
+                sub_items.append(current_sub)
+            per_mark = round(section_marks / len(sub_items), 2) if (section_marks and sub_items) else None
+            for sub in sub_items:
+                sub_text = "\n".join(sub).strip()
+                if not sub_text:
+                    continue
+                if per_mark is not None and _MARKS_RE.search(sub_text) is None:
+                    sub_text = f"{sub_text} ({per_mark} درجة)"
+                expanded[next_seq] = sub_text
+                next_seq += 1
+        elif has_choices_inside and len(sub_starts) >= 2 and not re.match(r"^(?:تعريف|أولاً|ثانياً)", header_line):
+            did_expand = True
+            sub_items = []
+            current_sub = None
+            for ln in lines:
+                m = _NUMBERED_QUESTION_RE.match(ln)
+                if m:
+                    if current_sub:
+                        sub_items.append(current_sub)
+                    rest = (m.group(2) or "").strip()
+                    current_sub = [rest] if rest else []
+                elif current_sub is not None:
+                    current_sub.append(ln)
+            if current_sub:
+                sub_items.append(current_sub)
+            for sub in sub_items:
+                sub_text = "\n".join(sub).strip()
+                if sub_text:
+                    expanded[next_seq] = sub_text
+                    next_seq += 1
+        else:
+            expanded[next_seq if did_expand else num] = "\n".join(lines).strip()
+            next_seq = max(next_seq + 1, num + 1)
+
+    return expanded
+
+
 def split_numbered_blocks(text: str) -> dict[int, str]:
     """Split text into {question_number: block_text}.
 
     Uses a two-tier strategy so sub-points like '1)', '2)', '3)' inside
-    'السؤال الأول' or 'إجابة السؤال الأول' stay grouped under their parent question.
+    'السؤال الأول' or 'إجابة السؤال الأول' stay grouped under their parent question,
+    while sectioned objective exams ('السؤال الأول: اختر الإجابة الصحيحة') expand cleanly.
     """
-    normalized = normalize_digits(text or "")
+    normalized = clean_extracted_text(text or "")
     raw_lines = [line.rstrip() for line in normalized.splitlines()]
 
     # Tier 1: Detect explicit major question headings first
@@ -232,13 +467,9 @@ def split_numbered_blocks(text: str) -> dict[int, str]:
                     continue
                 if not _DOTTED_LINE_RE.match(stripped):
                     blocks[current_num].append(stripped)
-        return {
-            num: "\n".join(_clean_block_lines(lines)).strip()
-            for num, lines in sorted(blocks.items())
-            if _clean_block_lines(lines)
-        }
+        return _expand_section_blocks(blocks)
 
-    # Tier 2: Fall back to plain numbered items (1., 1-, 1), (1))
+    # Tier 2: Fall back to plain numbered items (1., 1-, 1), (1), [1], 1/)
     blocks = {}
     current_num = None
     for line in raw_lines:
@@ -268,44 +499,36 @@ def split_numbered_blocks(text: str) -> dict[int, str]:
 
 
 def _parse_single_question_block(block: str) -> dict[str, Any]:
-    """Extract question text, marks, choices, and optional inline answer from a block."""
+    """Extract question text, marks, choices (single-line or inline), and optional inline answer."""
     inline_answer: str | None = None
-    body = block
-    ans_match = _INLINE_ANSWER_RE.search(block)
+    body = clean_extracted_text(block)
+    ans_match = _INLINE_ANSWER_RE.search(body)
     if ans_match:
         inline_answer = ans_match.group(1).strip()
-        body = block[: ans_match.start()].strip()
+        body = body[: ans_match.start()].strip()
 
-    marks: float | None = None
-    marks_match = _MARKS_RE.search(body)
-    if marks_match:
-        try:
-            candidate = float(marks_match.group(1))
-            if 0 < candidate <= 1000:
-                marks = candidate
-                body = (body[: marks_match.start()] + " " + body[marks_match.end():]).strip()
-        except ValueError:
-            pass
+    marks, body = _extract_marks_from_text(body)
 
     lines = _clean_block_lines(body.splitlines())
     question_lines: list[str] = []
     choices: list[dict[str, Any]] = []
 
     for line in lines:
-        choice_match = _CHOICE_RE.match(line)
-        if choice_match:
-            raw_label = choice_match.group(1).strip()
-            choice_text = choice_match.group(2).strip()
-            label = _ARABIC_CHOICE_TO_LATIN.get(raw_label.lower(), raw_label.upper())
-            if not any(c["choice_label"] == label for c in choices):
-                choices.append({
-                    "choice_label": label,
-                    "choice_text": choice_text,
-                    "is_correct": False,
-                    "sort_order": len(choices) + 1,
-                })
-        else:
-            question_lines.append(line)
+        for candidate in _split_inline_choices(line):
+            choice_match = _CHOICE_RE.match(candidate)
+            if choice_match:
+                raw_label = choice_match.group(1).strip()
+                choice_text = choice_match.group(2).strip()
+                label = _ARABIC_CHOICE_TO_LATIN.get(raw_label.lower(), raw_label.upper())
+                if not any(c["choice_label"] == label for c in choices):
+                    choices.append({
+                        "choice_label": label,
+                        "choice_text": choice_text,
+                        "is_correct": False,
+                        "sort_order": len(choices) + 1,
+                    })
+            else:
+                question_lines.append(candidate)
 
     return {
         "question_text": "\n".join(question_lines).strip(),

@@ -52,9 +52,11 @@ class HTRService:
 
     @staticmethod
     def _select_image_path(row) -> str:
-        processed = row["PreprocessedImagePath"]
+        # Prefer the original RGB image so ArabicHTREngine's HSV paper detector and
+        # internal background normalizer run with full color & stroke/dot fidelity.
         original = row["OriginalImagePath"]
-        return processed or original
+        processed = row["PreprocessedImagePath"]
+        return original or processed
 
     def recognize_page(self, page_id: int) -> dict[str, Any]:
         with self.manager.connection() as conn:
