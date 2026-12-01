@@ -117,7 +117,7 @@ class TextDetector:
         self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
 
-    def prob_map(self, page: np.ndarray, side: int = 1280) -> np.ndarray:
+    def prob_map(self, page: np.ndarray, side: int = 1600) -> np.ndarray:
         """Text probability at the input resolution (float32 in [0, 1])."""
         bgr = page if page.ndim == 3 else cv2.cvtColor(page, cv2.COLOR_GRAY2BGR)
         h, w = bgr.shape[:2]

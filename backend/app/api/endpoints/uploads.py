@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 import fitz
-from PIL import Image
+from PIL import Image, ImageOps
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -412,6 +412,31 @@ def upload_answer_page(
         file.file.close()
 
 
+_IMAGE_DOC_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+def _select_docs_for_type(docs: list, doc_type: str) -> list:
+    """Return the active document(s) for a given DocumentType (ordered oldest->newest).
+
+    If the latest upload is a multi-image sequence (individual image files), collect all
+    consecutive image uploads of that type so every photographed page is extracted.
+    """
+    typed = [d for d in docs if d["DocumentType"] == doc_type]
+    if not typed:
+        return []
+    first_ext = Path(str(typed[0]["StoredPath"])).suffix.lower()
+    if first_ext not in _IMAGE_DOC_EXTENSIONS:
+        return [typed[0]]
+    image_group = []
+    for doc in typed:
+        if Path(str(doc["StoredPath"])).suffix.lower() in _IMAGE_DOC_EXTENSIONS:
+            image_group.append(doc)
+        else:
+            break
+    image_group.reverse()
+    return image_group
+
+
 def auto_extract_exam_questions_if_needed(
     manager,
     exam_id: int,
@@ -439,25 +464,27 @@ def auto_extract_exam_questions_if_needed(
     if not docs:
         return 0
 
-    latest_exam_doc = next((d for d in docs if d["DocumentType"] == "EXAM_PAPER"), None)
-    latest_model_doc = next((d for d in docs if d["DocumentType"] == "MODEL_ANSWER"), None)
+    exam_docs = _select_docs_for_type(docs, "EXAM_PAPER")
+    model_docs = _select_docs_for_type(docs, "MODEL_ANSWER")
     allowed_root = (manager.storage_dir / "exam_documents").resolve()
 
-    def _read_doc(doc_row) -> str:
-        if doc_row is None:
-            return ""
-        file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
-        try:
-            file_path.relative_to(allowed_root)
-        except ValueError:
-            return ""
-        if not file_path.is_file():
-            return ""
-        text, _ = extract_text_from_file(file_path, htr_engine=htr_engine)
-        return text
+    def _read_docs(doc_rows: list) -> str:
+        parts: list[str] = []
+        for doc_row in doc_rows:
+            file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
+            try:
+                file_path.relative_to(allowed_root)
+            except ValueError:
+                continue
+            if not file_path.is_file():
+                continue
+            text, _ = extract_text_from_file(file_path, htr_engine=htr_engine)
+            if text.strip():
+                parts.append(text.strip())
+        return "\n\n".join(parts)
 
-    exam_text = _read_doc(latest_exam_doc)
-    model_text = _read_doc(latest_model_doc)
+    exam_text = _read_docs(exam_docs)
+    model_text = _read_docs(model_docs)
     raw_questions = build_questions_from_documents(
         exam_text=exam_text,
         model_text=model_text,
@@ -852,6 +879,187 @@ def upload_exam_document(
         file.file.close()
 
 
+@router.post("/answer-pages-batch", status_code=201)
+def upload_answer_pages_batch(
+    request: Request,
+    exam_student_id: int = Form(..., gt=0),
+    start_page_number: int | None = Form(default=None, ge=1),
+    files: list[UploadFile] = File(...),
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    """Upload multiple student answer page images in a single request with safe sequential page numbering."""
+    if not files:
+        raise HTTPException(status_code=400, detail="يرجى اختيار صورة واحدة على الأقل.")
+    if len(files) > MAX_PDF_PAGES:
+        raise HTTPException(status_code=422, detail=f"الحد الأقصى لرفع الصور في المرة الواحدة هو {MAX_PDF_PAGES} صورة.")
+
+    manager = request.app.state.db_manager
+    _ensure_teacher_exam_student_access(manager, exam_student_id, actor)
+
+    with manager.connection() as conn:
+        used_pages = {
+            int(row[0])
+            for row in conn.execute(
+                """SELECT P.PageNumber
+                   FROM AnswerPages P
+                   JOIN AnswerSheets S ON S.AnswerSheetId=P.AnswerSheetId
+                   WHERE S.ExamStudentId=?""",
+                (exam_student_id,),
+            ).fetchall()
+        }
+
+    next_page = start_page_number if start_page_number is not None else (max(used_pages) + 1 if used_pages else 1)
+    results: list[dict] = []
+    for upload_file in files:
+        while next_page in used_pages:
+            next_page += 1
+        try:
+            result = upload_answer_page(
+                request=request,
+                exam_student_id=exam_student_id,
+                page_number=next_page,
+                file=upload_file,
+            )
+        except HTTPException as exc:
+            if results:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=f"تم رفع {len(results)} من أصل {len(files)} صور قبل حدوث خطأ في ({upload_file.filename}): {exc.detail}",
+                ) from exc
+            raise
+        used_pages.add(next_page)
+        next_page += 1
+        results.append(result)
+
+    return {
+        "status": "success",
+        "answer_sheet_id": results[0]["answer_sheet_id"] if results else None,
+        "exam_student_id": exam_student_id,
+        "pages_processed": len(results),
+        "pages": results,
+    }
+
+
+@router.post("/exam-documents", status_code=201)
+def upload_exam_documents_batch(
+    request: Request,
+    exam_id: int = Form(..., gt=0),
+    document_type: str = Form(...),
+    files: list[UploadFile] = File(...),
+    actor: dict = Depends(require_roles("Admin", "Teacher")),
+):
+    """Upload one or multiple files (e.g. multiple photos of an exam paper or model answer).
+
+    When 2+ images are uploaded together, they are combined in order into a single high-resolution
+    multi-page PDF so question extraction reads every page seamlessly.
+    """
+    if document_type not in {"EXAM_PAPER", "MODEL_ANSWER"}:
+        raise HTTPException(status_code=422, detail="document_type must be EXAM_PAPER or MODEL_ANSWER.")
+    if not files:
+        raise HTTPException(status_code=400, detail="يرجى اختيار ملف واحد على الأقل.")
+    if len(files) > MAX_PDF_PAGES:
+        raise HTTPException(status_code=422, detail=f"الحد الأقصى لعدد الصور في الدفعة الواحدة هو {MAX_PDF_PAGES}.")
+
+    if len(files) == 1:
+        single = upload_exam_document(
+            request=request,
+            exam_id=exam_id,
+            document_type=document_type,
+            file=files[0],
+            actor=actor,
+        )
+        return {**single, "files_merged": 1, "items": [single]}
+
+    # Check if all uploaded files are images -> bundle cleanly into one multi-page PDF
+    suffixes = [Path((f.filename or "").replace("\\", "/")).suffix.lower() for f in files]
+    if all(s in _IMAGE_DOC_EXTENSIONS for s in suffixes):
+        manager = request.app.state.db_manager
+        _ensure_teacher_exam_access(manager, exam_id, actor)
+        exam_documents_dir = manager.storage_dir / "exam_documents"
+        exam_documents_dir.mkdir(parents=True, exist_ok=True)
+        stored_name = f"{uuid.uuid4().hex}.pdf"
+        destination = exam_documents_dir / stored_name
+        pdf_doc = fitz.open()
+        total_raw = 0
+        try:
+            for idx, up in enumerate(files, start=1):
+                raw = up.file.read(MAX_UPLOAD_BYTES + 1)
+                up.file.close()
+                if not raw:
+                    raise HTTPException(status_code=400, detail=f"الصورة رقم {idx} فارغة.")
+                if len(raw) > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail=f"الصورة رقم {idx} تتجاوز الحد الأقصى 20 MB.")
+                total_raw += len(raw)
+                if total_raw > MAX_DOCUMENT_BYTES * 3:
+                    raise HTTPException(status_code=413, detail="إجمالي حجم الصور يتجاوز الحد المسموح به.")
+                try:
+                    with Image.open(io.BytesIO(raw)) as img:
+                        img = ImageOps.exif_transpose(img).convert("RGB")
+                        w, h = img.size
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=92)
+                        img_bytes = buf.getvalue()
+                except Exception as exc:
+                    raise HTTPException(status_code=415, detail=f"الصورة رقم {idx} ({up.filename}) غير صالحة.") from exc
+                page = pdf_doc.new_page(width=float(w), height=float(h))
+                page.insert_image(fitz.Rect(0, 0, float(w), float(h)), stream=img_bytes)
+
+            pdf_doc.save(str(destination), deflate=True)
+            pdf_doc.close()
+            size = destination.stat().st_size
+            prefix = "ورقة-الاختبار" if document_type == "EXAM_PAPER" else "نموذج-الإجابة"
+            merged_name = f"{prefix}-{len(files)}-صفحات.pdf"
+            relative_path = destination.relative_to(manager.base_dir).as_posix()
+            with manager.connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM Exams WHERE ExamId=?", (exam_id,)).fetchone() is None:
+                    raise HTTPException(status_code=404, detail="Exam not found.")
+                cursor = conn.execute(
+                    """INSERT INTO ExamDocuments
+                       (ExamId, DocumentType, OriginalFilename, StoredPath, MediaType, FileSizeBytes, UploadedByUserId)
+                       VALUES (?, ?, ?, ?, 'application/pdf', ?, ?)""",
+                    (exam_id, document_type, merged_name, relative_path, size, int(actor["UserId"])),
+                )
+                document_id = int(cursor.lastrowid)
+                conn.execute(
+                    """INSERT INTO AuditLogs (PerformedByUserId, EntityName, EntityId, ActionType, Details)
+                       VALUES (?, 'Exams', ?, 'EXAM_DOCUMENT_UPLOADED', ?)""",
+                    (int(actor["UserId"]), str(exam_id), f"{document_type}: {merged_name} ({len(files)} images)"),
+                )
+            return {
+                "document_id": document_id,
+                "exam_id": exam_id,
+                "document_type": document_type,
+                "filename": merged_name,
+                "media_type": "application/pdf",
+                "size_bytes": size,
+                "files_merged": len(files),
+                "items": [{"document_id": document_id, "filename": merged_name}],
+            }
+        except HTTPException:
+            pdf_doc.close()
+            destination.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            pdf_doc.close()
+            destination.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="تعذر دمج الصور وحفظ المستند.") from exc
+
+    # Otherwise store each non-image file individually
+    items = []
+    for up in files:
+        items.append(
+            upload_exam_document(
+                request=request,
+                exam_id=exam_id,
+                document_type=document_type,
+                file=up,
+                actor=actor,
+            )
+        )
+    return {**items[-1], "files_merged": len(items), "items": items}
+
+
 @router.get("/exams/{exam_id}/documents")
 def list_exam_documents(
     exam_id: int,
@@ -967,8 +1175,8 @@ def extract_exam_questions(
     if not docs:
         raise HTTPException(status_code=422, detail="ارفع ورقة الاختبار أو نموذج الإجابة أولاً ثم أعد المحاولة.")
 
-    latest_exam_doc = next((d for d in docs if d["DocumentType"] == "EXAM_PAPER"), None)
-    latest_model_doc = next((d for d in docs if d["DocumentType"] == "MODEL_ANSWER"), None)
+    exam_docs = _select_docs_for_type(docs, "EXAM_PAPER")
+    model_docs = _select_docs_for_type(docs, "MODEL_ANSWER")
 
     htr_engine = getattr(request.app.state, "htr_engine", None)
     if htr_engine is None:
@@ -981,20 +1189,28 @@ def extract_exam_questions(
 
     allowed_root = (manager.storage_dir / "exam_documents").resolve()
 
-    def _safe_extract(doc_row) -> tuple[str, str]:
-        if doc_row is None:
+    def _safe_extract_group(doc_rows: list) -> tuple[str, str]:
+        if not doc_rows:
             return "", "none"
-        file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
-        try:
-            file_path.relative_to(allowed_root)
-        except ValueError:
-            return "", "invalid_path"
-        if not file_path.is_file():
-            return "", "missing_file"
-        return extract_text_from_file(file_path, htr_engine=htr_engine)
+        parts: list[str] = []
+        methods: list[str] = []
+        for doc_row in doc_rows:
+            file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
+            try:
+                file_path.relative_to(allowed_root)
+            except ValueError:
+                continue
+            if not file_path.is_file():
+                continue
+            text, method = extract_text_from_file(file_path, htr_engine=htr_engine)
+            if text.strip():
+                parts.append(text.strip())
+            if method:
+                methods.append(method)
+        return "\n\n".join(parts), (methods[0] if len(set(methods)) == 1 else "+".join(dict.fromkeys(methods)) or "none")
 
-    exam_text, exam_method = _safe_extract(latest_exam_doc)
-    model_text, model_method = _safe_extract(latest_model_doc)
+    exam_text, exam_method = _safe_extract_group(exam_docs)
+    model_text, model_method = _safe_extract_group(model_docs)
 
     remaining_marks = max(0.0, float(exam["TotalMarks"]) - float(exam["AllocatedMarks"] or 0))
     budget_marks = remaining_marks if remaining_marks > 0 else float(exam["TotalMarks"])
@@ -1013,8 +1229,8 @@ def extract_exam_questions(
 
     return {
         "exam_id": exam_id,
-        "exam_document": latest_exam_doc["OriginalFilename"] if latest_exam_doc else None,
-        "model_document": latest_model_doc["OriginalFilename"] if latest_model_doc else None,
+        "exam_document": " + ".join(str(d["OriginalFilename"]) for d in exam_docs) if exam_docs else None,
+        "model_document": " + ".join(str(d["OriginalFilename"]) for d in model_docs) if model_docs else None,
         "exam_extraction_method": exam_method,
         "model_extraction_method": model_method,
         "exam_text": exam_text,

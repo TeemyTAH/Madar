@@ -419,6 +419,22 @@ class GradingService:
                 choice_tf = _detect_true_false(item["choice_text"])
                 if choice_tf is tf_val:
                     return item["choice_id"]
+        # Token-overlap fallback for OCR-noisy choice text
+        from backend.app.services.document_parser import normalize_simple
+        norm_tokens = set(normalize_simple(text).split())
+        if norm_tokens:
+            best_id = None
+            best_overlap = 0.0
+            for item in formatted:
+                c_tokens = set(normalize_simple(item["choice_text"]).split())
+                if not c_tokens:
+                    continue
+                overlap = len(norm_tokens & c_tokens) / len(c_tokens)
+                if overlap >= 0.5 and overlap > best_overlap:
+                    best_overlap = overlap
+                    best_id = item["choice_id"]
+            if best_id is not None:
+                return best_id
         return None
 
     def _populate_answers_from_pages(
@@ -511,6 +527,24 @@ class GradingService:
         numbered = split_numbered_blocks(combined_text)
         raw_lines = [line.strip() for line in combined_text.splitlines() if line.strip()]
 
+        # If HTR did not detect clear question numbers, distribute text cleanly across questions
+        fallback_chunks: list[str] = []
+        if not numbered and unmapped_needing_ocr:
+            if len(unmapped_needing_ocr) == 1:
+                fallback_chunks = [combined_text]
+            elif len(page_texts) == len(unmapped_needing_ocr):
+                fallback_chunks = list(page_texts)
+            elif len(raw_lines) >= len(unmapped_needing_ocr):
+                q_total = len(unmapped_needing_ocr)
+                base_sz, extra = divmod(len(raw_lines), q_total)
+                pos = 0
+                for i in range(q_total):
+                    take = base_sz + (1 if i < extra else 0)
+                    fallback_chunks.append("\n".join(raw_lines[pos:pos + take]))
+                    pos += take
+            else:
+                fallback_chunks = list(raw_lines)
+
         with self.manager.connection() as conn:
             for idx, ans in enumerate(unmapped_needing_ocr):
                 ans_id = int(ans["AnswerId"])
@@ -518,11 +552,8 @@ class GradingService:
                 q_type = str(ans["QuestionType"])
 
                 extracted = numbered.get(q_num, "")
-                if not extracted:
-                    if len(answers) == 1:
-                        extracted = combined_text
-                    elif idx < len(raw_lines) and not numbered:
-                        extracted = raw_lines[idx]
+                if not extracted and idx < len(fallback_chunks):
+                    extracted = fallback_chunks[idx]
 
                 if not extracted:
                     continue

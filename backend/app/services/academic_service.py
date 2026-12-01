@@ -781,12 +781,101 @@ class AcademicService:
                 self._assert_exam_access(conn, int(old["ExamId"]), actor)
                 if "model_answer" in payload and payload["model_answer"] is None and old["QuestionType"] in {"SHORT_ANSWER", "ESSAY"}:
                     raise AcademicValidationError("This question type requires a model answer")
-                assignments = ", ".join(f"{mapping[key]}=?" for key in payload)
-                conn.execute(f"UPDATE Questions SET {assignments} WHERE QuestionId=?", (*payload.values(), question_id))
+
+                old_max = float(old["MaxMarks"])
+                new_max = float(payload["max_marks"]) if "max_marks" in payload else old_max
+                criteria = conn.execute(
+                    "SELECT CriterionId, AllocatedMarks FROM RubricCriteria WHERE QuestionId=? ORDER BY SortOrder, CriterionId",
+                    (question_id,),
+                ).fetchall()
+
+                def _compute_rebalanced(target_total: float) -> list[tuple[int, float]]:
+                    if not criteria:
+                        return []
+                    old_sum = sum(float(c["AllocatedMarks"]) for c in criteria)
+                    rebalanced: list[tuple[int, float]] = []
+                    running = 0.0
+                    for idx, crit in enumerate(criteria):
+                        if idx == len(criteria) - 1:
+                            val = round(max(0.0, target_total - running), 2)
+                        elif old_sum > 0:
+                            val = round(max(0.0, (float(crit["AllocatedMarks"]) / old_sum) * target_total), 2)
+                        else:
+                            val = round(target_total / len(criteria), 2)
+                        running += val
+                        rebalanced.append((int(crit["CriterionId"]), val))
+                    return rebalanced
+
+                if "max_marks" in payload and abs(new_max - old_max) > 1e-6:
+                    # Never silently alter final-approved scores.
+                    approved_conflict = conn.execute(
+                        "SELECT 1 FROM QuestionAnswers WHERE QuestionId=? AND IsApproved=1 AND ApprovedScore > ?",
+                        (question_id, new_max),
+                    ).fetchone()
+                    if approved_conflict is not None:
+                        raise AcademicConflictError(
+                            "لا يمكن تقليل الدرجة القصوى للسؤال لأقل من درجة معتمدة نهائياً."
+                        )
+
+                    rebalanced = _compute_rebalanced(new_max)
+
+                    if new_max < old_max:
+                        # Clamp unapproved scores & criterion evaluations first so triggers allow the reduction.
+                        old_map = {int(c["CriterionId"]): float(c["AllocatedMarks"]) for c in criteria}
+                        ordered_down = sorted(rebalanced, key=lambda pair: pair[1] - old_map.get(pair[0], 0.0))
+                        for crit_id, crit_marks in ordered_down:
+                            conn.execute(
+                                """UPDATE AnswerCriterionEvaluations
+                                   SET AwardedMarks = ?
+                                   WHERE CriterionId = ? AND AwardedMarks > ?
+                                     AND AnswerId IN (SELECT AnswerId FROM QuestionAnswers WHERE QuestionId=? AND IsApproved=0)""",
+                                (crit_marks, crit_id, crit_marks, question_id),
+                            )
+                            conn.execute(
+                                "UPDATE RubricCriteria SET AllocatedMarks=? WHERE CriterionId=?",
+                                (crit_marks, crit_id),
+                            )
+                        conn.execute(
+                            """UPDATE QuestionAnswers
+                               SET SuggestedScore = CASE WHEN SuggestedScore IS NOT NULL AND SuggestedScore > ? THEN ? ELSE SuggestedScore END,
+                                   AdjustedScore  = CASE WHEN AdjustedScore  IS NOT NULL AND AdjustedScore  > ? THEN ? ELSE AdjustedScore  END,
+                                   UpdatedAt = CURRENT_TIMESTAMP
+                               WHERE QuestionId = ? AND IsApproved = 0""",
+                            (new_max, new_max, new_max, new_max, question_id),
+                        )
+
+                    assignments = ", ".join(f"{mapping[key]}=?" for key in payload)
+                    conn.execute(f"UPDATE Questions SET {assignments} WHERE QuestionId=?", (*payload.values(), question_id))
+
+                    if new_max > old_max and rebalanced:
+                        # Update decreasing criteria first, then increasing, so intermediate SUM <= new_max.
+                        old_map = {int(c["CriterionId"]): float(c["AllocatedMarks"]) for c in criteria}
+                        ordered = sorted(rebalanced, key=lambda pair: pair[1] - old_map.get(pair[0], 0.0))
+                        for crit_id, crit_marks in ordered:
+                            conn.execute(
+                                "UPDATE RubricCriteria SET AllocatedMarks=? WHERE CriterionId=?",
+                                (crit_marks, crit_id),
+                            )
+                else:
+                    assignments = ", ".join(f"{mapping[key]}=?" for key in payload)
+                    conn.execute(f"UPDATE Questions SET {assignments} WHERE QuestionId=?", (*payload.values(), question_id))
+
+                # Keep single-criterion rubric description in sync when model_answer is edited.
+                if "model_answer" in payload and payload["model_answer"] and len(criteria) == 1:
+                    conn.execute(
+                        "UPDATE RubricCriteria SET CriterionDescription=? WHERE CriterionId=?",
+                        (str(payload["model_answer"]), int(criteria[0]["CriterionId"])),
+                    )
+
                 new = conn.execute("SELECT * FROM Questions WHERE QuestionId=?", (question_id,)).fetchone()
                 _audit(conn, actor_user_id, "Questions", question_id, "QUESTION_UPDATED", old_value=dict(old), new_value=dict(new))
         except sqlite3.IntegrityError as exc:
-            raise AcademicConflictError(f"Question update conflicts with allocated marks or existing evaluations: {exc}") from exc
+            message = str(exc)
+            if "Question marks exceed" in message:
+                raise AcademicConflictError(
+                    "مجموع درجات الأسئلة يتجاوز الدرجة الكلية للاختبار. ارفع الدرجة الكلية للاختبار أولاً من زر «تعديل الاختبار»."
+                ) from exc
+            raise AcademicConflictError(f"تعذر تحديث السؤال بسبب تعارض في الدرجات: {message}") from exc
         return self.get_question(question_id)
 
     def delete_question(

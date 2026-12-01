@@ -59,6 +59,7 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
   const [editing, setEditing] = useState(null)
   const [editForm, setEditForm] = useState({ question_text: '', model_answer: '', max_marks: '1' })
   const [saving, setSaving] = useState(false)
+  const [savedNotice, setSavedNotice] = useState('')
   const [form, setForm] = useState(initialQuestion)
   const [options, setOptions] = useState(defaultOptionsForType('MULTIPLE_CHOICE'))
   const [accepted, setAccepted] = useState('')
@@ -141,7 +142,9 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
         if (type === 'ESSAY' && !payload.model_answer) throw new Error('الإجابة النموذجية مطلوبة للسؤال المقالي.')
       }
       await api(`/academic/exams/${examId}/questions`, { method: 'POST', body: payload })
-      setOpen(false); notify('تمت إضافة السؤال وتحديث سجلات الإجابات المرتبطة.', 'success')
+      setOpen(false)
+      setSavedNotice(`✓ تم حفظ السؤال رقم ${payload.question_number} بنجاح.`)
+      notify('✓ تمت إضافة السؤال وتحديث سجلات الإجابات المرتبطة.', 'success')
       await load()
       onChanged?.()
     } catch (err) { setError(err.message) }
@@ -171,8 +174,10 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
         body.model_answer = editForm.model_answer.trim() || null
       }
       await api(`/academic/questions/${editing.QuestionId}`, { method: 'PATCH', body })
+      const qNum = editing.QuestionNumber
       setEditing(null)
-      notify('تم تحديث السؤال بنجاح.', 'success')
+      setSavedNotice(`✓ تم حفظ تعديلات السؤال رقم ${qNum} (الدرجة: ${formatNumber(body.max_marks)}) بنجاح.`)
+      notify('✓ تم تحديث وحفظ السؤال بنجاح.', 'success')
       await load()
       onChanged?.()
     } catch (err) { setError(err.message) }
@@ -200,6 +205,7 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
         {user.role_name !== 'Reviewer' && <Button onClick={openForm}>＋ إضافة سؤال</Button>}
       </div>
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
+      {savedNotice && <Alert tone="success" onClose={() => setSavedNotice('')}>{savedNotice}</Alert>}
       {loading ? <Loading /> : questions.length ? (
         <div className="question-list">
           {questions.map((question) => {
@@ -242,7 +248,7 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
               <Field label="نوع السؤال"><select value={type} onChange={(e) => handleTypeChange(e.target.value)}>
                 {Object.entries(typeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
               </select></Field>
-              <Field label="الدرجة القصوى"><input type="number" min="0.01" step="0.25" required value={form.max_marks} onChange={(e) => setForm({ ...form, max_marks: e.target.value })} /></Field>
+              <Field label="الدرجة القصوى"><input type="number" min="0.01" step="any" required value={form.max_marks} onChange={(e) => setForm({ ...form, max_marks: e.target.value })} /></Field>
             </div>
             <Field label="نص السؤال"><textarea rows="3" required value={form.question_text} onChange={(e) => setForm({ ...form, question_text: e.target.value })} placeholder="اكتب نص السؤال..." /></Field>
             {['SHORT_ANSWER', 'ESSAY', 'ASSIGNMENT'].includes(type) && <Field label="الإجابة النموذجية"><textarea rows="3" value={form.model_answer} onChange={(e) => setForm({ ...form, model_answer: e.target.value })} placeholder="الإجابة النموذجية..." /></Field>}
@@ -268,7 +274,7 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
                   <div className="criterion-builder" key={index}>
                     <div className="criterion-top"><strong>المعيار {index + 1}</strong>{criteria.length > 1 && <Button size="sm" variant="danger-ghost" type="button" onClick={() => setCriteria((current) => current.filter((_, i) => i !== index))}>حذف</Button>}</div>
                     <div className="form-row"><Field label="عنوان المعيار"><input value={item.criterion_title} onChange={(e) => setCriteria((current) => current.map((x, i) => i === index ? { ...x, criterion_title: e.target.value } : x))} /></Field>
-                      <Field label="الدرجة"><input type="number" min="0" step="0.25" value={item.allocated_marks} onChange={(e) => setCriteria((current) => current.map((x, i) => i === index ? { ...x, allocated_marks: e.target.value } : x))} placeholder={form.max_marks} /></Field></div>
+                      <Field label="الدرجة"><input type="number" min="0" step="any" value={item.allocated_marks} onChange={(e) => setCriteria((current) => current.map((x, i) => i === index ? { ...x, allocated_marks: e.target.value } : x))} placeholder={form.max_marks} /></Field></div>
                     <Field label="وصف المعيار / الكلمات المفتاحية"><textarea rows="2" value={item.criterion_description} onChange={(e) => setCriteria((current) => current.map((x, i) => i === index ? { ...x, criterion_description: e.target.value } : x))} /></Field>
                   </div>
                 ))}
@@ -288,8 +294,8 @@ function QuestionsTab({ examId, user, notify, onChanged }) {
             {['SHORT_ANSWER', 'ESSAY', 'ASSIGNMENT', 'FILL_BLANK'].includes(editing.QuestionType) && (
               <Field label="الإجابة النموذجية"><textarea rows="3" value={editForm.model_answer} onChange={(e) => setEditForm({ ...editForm, model_answer: e.target.value })} /></Field>
             )}
-            <Field label="الدرجة القصوى"><input type="number" min="0.01" step="0.25" required value={editForm.max_marks} onChange={(e) => setEditForm({ ...editForm, max_marks: e.target.value })} /></Field>
-            <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setEditing(null)}>إلغاء</Button><Button type="submit" disabled={saving}>{saving ? 'جارٍ التحديث...' : 'حفظ التعديلات'}</Button></div>
+            <Field label="الدرجة القصوى"><input type="number" min="0.01" step="any" required value={editForm.max_marks} onChange={(e) => setEditForm({ ...editForm, max_marks: e.target.value })} /></Field>
+            <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setEditing(null)}>إلغاء</Button><Button type="submit" disabled={saving}>{saving ? 'جارٍ الحفظ...' : '✓ حفظ التعديلات'}</Button></div>
           </form>
         </Modal>
       )}
@@ -446,10 +452,15 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
   const [autoGradeOnUpload, setAutoGradeOnUpload] = useState(true)
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
+  const [uploadStatusText, setUploadStatusText] = useState('')
+  const [dragActive, setDragActive] = useState(false)
+  const [savedNotice, setSavedNotice] = useState('')
   const [gradingAll, setGradingAll] = useState(false)
   const [gradingSheetId, setGradingSheetId] = useState(null)
   const [batchSummary, setBatchSummary] = useState(null)
   const [error, setError] = useState('')
+
+  const sortFilesNaturally = (list) => [...list].sort((a, b) => a.name.localeCompare(b.name, 'ar', { numeric: true, sensitivity: 'base' }))
 
   const load = useCallback(async () => {
     setLoading(true); setError('')
@@ -480,53 +491,78 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
 
   const addFiles = (selected) => {
     const incoming = Array.from(selected || [])
-    if (incoming.length) setFiles((current) => [...current, ...incoming])
+    if (incoming.length) {
+      setFiles((current) => sortFilesNaturally([...current, ...incoming]))
+    }
+  }
+
+  const removeSelectedFile = (index) => {
+    setFiles((current) => current.filter((_, i) => i !== index))
   }
 
   const upload = async (event) => {
     event.preventDefault()
     if (!files.length || !selectedEnrollment) return
-    setUploading(true); setError('')
+    setUploading(true); setError(''); setSavedNotice('')
     let nextPage = Number(pageNumber)
     let uploadedPages = 0
     let uploadedDocs = 0
     let lastSheetId = null
     let lastGrading = null
     try {
+      const textDocs = []
+      const pdfDocs = []
+      const imageFiles = []
       for (const file of files) {
         const lower = file.name.toLowerCase()
-        if (lower.endsWith('.docx') || lower.endsWith('.txt')) {
-          const form = new FormData()
-          form.append('exam_student_id', selectedEnrollment)
-          form.append('auto_grade', autoGradeOnUpload ? 'true' : 'false')
-          form.append('file', file)
-          const result = await api('/uploads/answer-text-document', { method: 'POST', body: form })
-          uploadedDocs += 1
-          lastSheetId = result.answer_sheet_id
-          if (result.grading) lastGrading = result.grading
-        } else if (lower.endsWith('.pdf')) {
-          const form = new FormData()
-          form.append('exam_student_id', selectedEnrollment)
-          form.append('page_number', String(nextPage))
-          form.append('file', file)
-          const result = await api('/uploads/answer-document', { method: 'POST', body: form })
-          nextPage += Number(result.pages_processed || 0)
-          uploadedPages += Number(result.pages_processed || 0)
-          lastSheetId = result.answer_sheet_id || result.pages?.[0]?.answer_sheet_id || lastSheetId
-        } else {
-          const form = new FormData()
-          form.append('exam_student_id', selectedEnrollment)
-          form.append('page_number', String(nextPage))
-          form.append('file', file)
-          const result = await api('/uploads/answer-page', { method: 'POST', body: form })
-          nextPage += 1
-          uploadedPages += 1
-          lastSheetId = result.answer_sheet_id || lastSheetId
-        }
+        if (lower.endsWith('.docx') || lower.endsWith('.txt')) textDocs.push(file)
+        else if (lower.endsWith('.pdf')) pdfDocs.push(file)
+        else imageFiles.push(file)
+      }
+
+      // 1) Upload all selected images together in a single batch request
+      if (imageFiles.length > 0) {
+        setUploadStatusText(`جارٍ رفع ومعالجة ${imageFiles.length} صورة معاً...`)
+        const form = new FormData()
+        form.append('exam_student_id', selectedEnrollment)
+        form.append('start_page_number', String(nextPage))
+        for (const img of imageFiles) form.append('files', img)
+        const result = await api('/uploads/answer-pages-batch', { method: 'POST', body: form })
+        const count = Number(result.pages_processed || imageFiles.length)
+        nextPage += count
+        uploadedPages += count
+        lastSheetId = result.answer_sheet_id || lastSheetId
+      }
+
+      // 2) Upload PDFs
+      for (const file of pdfDocs) {
+        setUploadStatusText(`جارٍ رفع ملف PDF: ${file.name}...`)
+        const form = new FormData()
+        form.append('exam_student_id', selectedEnrollment)
+        form.append('page_number', String(nextPage))
+        form.append('file', file)
+        const result = await api('/uploads/answer-document', { method: 'POST', body: form })
+        nextPage += Number(result.pages_processed || 0)
+        uploadedPages += Number(result.pages_processed || 0)
+        lastSheetId = result.answer_sheet_id || result.pages?.[0]?.answer_sheet_id || lastSheetId
+      }
+
+      // 3) Upload Word/Text student answers
+      for (const file of textDocs) {
+        setUploadStatusText(`جارٍ قراءة وتصحيح ${file.name}...`)
+        const form = new FormData()
+        form.append('exam_student_id', selectedEnrollment)
+        form.append('auto_grade', autoGradeOnUpload ? 'true' : 'false')
+        form.append('file', file)
+        const result = await api('/uploads/answer-text-document', { method: 'POST', body: form })
+        uploadedDocs += 1
+        lastSheetId = result.answer_sheet_id
+        if (result.grading) lastGrading = result.grading
       }
 
       // If images or PDFs were uploaded and auto-grade is enabled, run sheet grading right away
       if (autoGradeOnUpload && !lastGrading && lastSheetId && (exam?.QuestionCount > 0 || exam?.DocumentCount > 0)) {
+        setUploadStatusText('جارٍ استخراج النص وتشغيل التصحيح الآلي...')
         try {
           lastGrading = await api(`/grading/answer-sheets/${lastSheetId}/grade`, { method: 'POST' })
         } catch {
@@ -534,16 +570,16 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
         }
       }
 
+      let doneMsg = ''
       if (lastGrading) {
-        notify(
-          `تم رفع إجابة الطالب وتصحيحها آلياً: ${formatNumber(lastGrading.total_suggested_score)} / ${formatNumber(lastGrading.max_marks)} (${formatNumber(lastGrading.percentage)}%)`,
-          'success',
-        )
+        doneMsg = `✓ تم رفع (${uploadedPages + uploadedDocs}) ملف وتصحيحها آلياً: ${formatNumber(lastGrading.total_suggested_score)} / ${formatNumber(lastGrading.max_marks)} (${formatNumber(lastGrading.percentage)}%)`
       } else if (uploadedDocs) {
-        notify(`تم رفع وقراءة ${uploadedDocs} ملف إجابة طالب بنجاح.`, 'success')
+        doneMsg = `✓ تم رفع وقراءة ${uploadedDocs} ملف إجابة طالب بنجاح.`
       } else {
-        notify(`تم رفع ومعالجة ${uploadedPages} صفحة إجابة بنجاح.`, 'success')
+        doneMsg = `✓ تم رفع ومعالجة ${uploadedPages} صفحة إجابة بنجاح.`
       }
+      setSavedNotice(doneMsg)
+      notify(doneMsg, 'success')
 
       setFiles([])
       for (const id of ['answer-page-word', 'answer-page-files', 'answer-page-camera', 'answer-page-pdf']) {
@@ -556,7 +592,7 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
     } catch (err) {
       setError(`${err.message}${uploadedPages || uploadedDocs ? ` (تمت معالجة ${uploadedPages + uploadedDocs} عنصر قبل الخطأ)` : ''}`)
       await load()
-    } finally { setUploading(false) }
+    } finally { setUploading(false); setUploadStatusText('') }
   }
 
   const createManualSheet = async (enrollment) => {
@@ -603,6 +639,7 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
   return (
     <div className="page-stack compact-stack">
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
+      {savedNotice && <Alert tone="success" onClose={() => setSavedNotice('')}>{savedNotice}</Alert>}
 
       {user.role_name !== 'Reviewer' && (
         <div className="grading-banner">
@@ -641,36 +678,56 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
               </Field>
               <Field label="رقم أول صفحة (للصور/PDF)"><input type="number" min="1" required value={pageNumber} onChange={(e) => setPageNumber(e.target.value)} /></Field>
             </div>
+            <div
+              className={`dropzone-box ${dragActive ? 'dropzone-active' : ''}`}
+              onDragOver={(e) => { e.preventDefault(); setDragActive(true) }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragActive(false)
+                addFiles(e.dataTransfer?.files)
+              }}
+            >
+              <strong>اسحب وأفلت عدة صور أو ملفات إجابة هنا دفعة واحدة</strong>
+              <small>أو اختر عدة صور معاً من أي خيار أدناه (يدعم رفع حتى 30 صورة بالمرة الواحدة مرتّبة تلقائياً)</small>
+            </div>
             <div className="document-upload-grid">
+              <Field label="اختيار صور متعددة معاً" hint="يمكنك تحديد أكثر من صورة بالمرة الواحدة (PNG, JPG, WEBP).">
+                <input id="answer-page-files" type="file" accept="image/*" multiple onChange={(e) => { addFiles(e.target.files); e.target.value = '' }} />
+              </Field>
               <Field label="ملف إجابة Word أو نص (DOCX / TXT)" hint="يقرأ إجابات الطالب النصية بدقة 100% ويصححها فوراً.">
-                <input id="answer-page-word" type="file" accept=".docx,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" onChange={(e) => addFiles(e.target.files)} />
+                <input id="answer-page-word" type="file" accept=".docx,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" onChange={(e) => { addFiles(e.target.files); e.target.value = '' }} />
               </Field>
               <Field label="ملف إجابات PDF" hint="يدعم PDF النصي والممسوح ضوئياً (حتى 30 صفحة).">
-                <input id="answer-page-pdf" type="file" accept="application/pdf,.pdf" onChange={(e) => addFiles(e.target.files)} />
+                <input id="answer-page-pdf" type="file" accept="application/pdf,.pdf" onChange={(e) => { addFiles(e.target.files); e.target.value = '' }} />
               </Field>
-              <Field label="اختيار صور متعددة" hint="PNG, JPG, JPEG, TIFF, BMP, WEBP — حتى 20 MB للصورة.">
-                <input id="answer-page-files" type="file" accept="image/*" multiple onChange={(e) => addFiles(e.target.files)} />
-              </Field>
-              <Field label="التصوير بالكاميرا" hint="على الهاتف يفتح الكاميرا الخلفية.">
-                <input id="answer-page-camera" type="file" accept="image/*" capture="environment" onChange={(e) => addFiles(e.target.files)} />
+              <Field label="التصوير بالكاميرا" hint="يمكنك إضافة أكثر من صورة متتالية قبل الضغط على الرفع.">
+                <input id="answer-page-camera" type="file" accept="image/*" capture="environment" onChange={(e) => { addFiles(e.target.files); e.target.value = '' }} />
               </Field>
             </div>
             {files.length > 0 && (
               <div className="selected-files">
                 <div className="inline-actions" style={{ justifyContent: 'space-between' }}>
-                  <strong>الملفات المختارة ({files.length})</strong>
-                  <Button type="button" size="sm" variant="danger-ghost" onClick={() => setFiles([])}>مسح القائمة</Button>
+                  <strong>الملفات المختارة للرفع ({files.length})</strong>
+                  <Button type="button" size="sm" variant="danger-ghost" onClick={() => setFiles([])}>مسح الكل</Button>
                 </div>
-                {files.map((item, index) => <span key={`${item.name}-${index}`}>{item.name} · {(item.size / 1024 / 1024).toFixed(2)} MB</span>)}
+                <div className="file-chip-list">
+                  {files.map((item, index) => (
+                    <span className="file-chip" key={`${item.name}-${index}`}>
+                      {index + 1}. {item.name} ({(item.size / 1024 / 1024).toFixed(2)} MB)
+                      <button type="button" aria-label="إزالة الملف" onClick={() => removeSelectedFile(index)}>×</button>
+                    </span>
+                  ))}
+                </div>
               </div>
             )}
             <div className="form-actions split-actions">
               <label className="check-line">
                 <input type="checkbox" checked={autoGradeOnUpload} onChange={(e) => setAutoGradeOnUpload(e.target.checked)} />
-                تشغيل التصحيح الآلي فوراً بعد رفع الملف
+                تشغيل التصحيح الآلي فوراً بعد رفع الملفات
               </label>
               <Button type="submit" disabled={uploading || !files.length || !selectedEnrollment}>
-                {uploading ? 'جارٍ الرفع والتصحيح...' : `رفع ${files.length || ''} ملف ${autoGradeOnUpload ? 'وتصحيح الإجابات' : 'وحفظ الإجابات'}`}
+                {uploading ? (uploadStatusText || 'جارٍ الرفع والتصحيح...') : `رفع ${files.length || ''} ملف ${autoGradeOnUpload ? 'وتصحيح الإجابات' : 'وحفظ الإجابات'}`}
               </Button>
             </div>
           </form>
@@ -749,15 +806,23 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
 
 function ExamDocumentsPanel({ examId, user, notify, onChanged, onGoToQuestions }) {
   const [documents, setDocuments] = useState([])
-  const [examPaper, setExamPaper] = useState(null)
-  const [modelAnswer, setModelAnswer] = useState(null)
+  const [examPapers, setExamPapers] = useState([])
+  const [modelAnswers, setModelAnswers] = useState([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
   const [extracting, setExtracting] = useState(false)
   const [savingBulk, setSavingBulk] = useState(false)
+  const [savedNotice, setSavedNotice] = useState('')
   const [drafts, setDrafts] = useState(null)
   const [extractMeta, setExtractMeta] = useState(null)
   const [error, setError] = useState('')
+
+  const sortFilesNaturally = (list) => [...list].sort((a, b) => a.name.localeCompare(b.name, 'ar', { numeric: true, sensitivity: 'base' }))
+  const appendDocFiles = (setter, fileList) => {
+    const incoming = Array.from(fileList || [])
+    if (!incoming.length) return
+    setter((current) => sortFilesNaturally([...current, ...incoming]))
+  }
 
   const load = useCallback(async () => {
     setLoading(true); setError('')
@@ -770,20 +835,25 @@ function ExamDocumentsPanel({ examId, user, notify, onChanged, onGoToQuestions }
   useEffect(() => { load() }, [load])
 
   const uploadDocument = async (type) => {
-    const file = type === 'EXAM_PAPER' ? examPaper : modelAnswer
-    if (!file) return
-    setBusy(type); setError('')
+    const fileList = type === 'EXAM_PAPER' ? examPapers : modelAnswers
+    if (!fileList.length) return
+    setBusy(type); setError(''); setSavedNotice('')
     try {
       const form = new FormData()
       form.append('exam_id', String(examId))
       form.append('document_type', type)
-      form.append('file', file)
-      await api('/uploads/exam-document', { method: 'POST', body: form })
-      if (type === 'EXAM_PAPER') setExamPaper(null)
-      else setModelAnswer(null)
+      for (const f of fileList) form.append('files', f)
+      const res = await api('/uploads/exam-documents', { method: 'POST', body: form })
+      if (type === 'EXAM_PAPER') setExamPapers([])
+      else setModelAnswers([])
       const input = document.getElementById(type === 'EXAM_PAPER' ? 'exam-paper-file' : 'model-answer-file')
       if (input) input.value = ''
-      notify(type === 'EXAM_PAPER' ? 'تم حفظ ورقة الاختبار.' : 'تم حفظ نموذج الإجابة.', 'success')
+      const label = type === 'EXAM_PAPER' ? 'ورقة الاختبار' : 'نموذج الإجابة'
+      const msg = fileList.length > 1
+        ? `✓ تم رفع ودمج ${fileList.length} ملفات لـ ${label} وحفظها بنجاح (${res.filename || ''}).`
+        : `✓ تم رفع وحفظ ${label} بنجاح.`
+      setSavedNotice(msg)
+      notify(msg, 'success')
       await load()
       onChanged?.()
     } catch (err) { setError(err.message) }
@@ -925,18 +995,47 @@ function ExamDocumentsPanel({ examId, user, notify, onChanged, onGoToQuestions }
   return (
     <div className="page-stack compact-stack">
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
+      {savedNotice && <Alert tone="success" onClose={() => setSavedNotice('')}>{savedNotice}</Alert>}
       {user.role_name !== 'Reviewer' && (
         <div className="document-upload-grid">
-          <Card title="1. رفع ورقة الاختبار" subtitle="PDF أو Word (DOCX) أو ملف نصي (TXT) أو صورة.">
+          <Card title="1. رفع ورقة الاختبار" subtitle="PDF أو Word (DOCX) أو ملف نصي (TXT) أو عدة صور معاً.">
             <form className="form-stack" onSubmit={(event) => { event.preventDefault(); uploadDocument('EXAM_PAPER') }}>
-              <Field label="ملف ورقة الاختبار"><input id="exam-paper-file" type="file" accept=".pdf,.docx,.txt,image/*" onChange={(e) => setExamPaper(e.target.files?.[0] || null)} required /></Field>
-              <Button type="submit" disabled={!examPaper || busy === 'EXAM_PAPER'}>{busy === 'EXAM_PAPER' ? 'جارٍ الرفع...' : 'رفع ورقة الاختبار'}</Button>
+              <Field label="ملف أو صور ورقة الاختبار" hint="يمكنك اختيار أكثر من صورة بالمرة الواحدة ليتم دمجها مرتّبة.">
+                <input id="exam-paper-file" type="file" accept=".pdf,.docx,.txt,image/*" multiple onChange={(e) => { appendDocFiles(setExamPapers, e.target.files); e.target.value = '' }} />
+              </Field>
+              {examPapers.length > 0 && (
+                <div className="file-chip-list">
+                  {examPapers.map((f, idx) => (
+                    <span className="file-chip" key={`${f.name}-${idx}`}>
+                      {idx + 1}. {f.name}
+                      <button type="button" onClick={() => setExamPapers((cur) => cur.filter((_, i) => i !== idx))}>×</button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <Button type="submit" disabled={!examPapers.length || busy === 'EXAM_PAPER'}>
+                {busy === 'EXAM_PAPER' ? 'جارٍ الرفع والحفظ...' : `رفع وحفظ ورقة الاختبار${examPapers.length > 1 ? ` (${examPapers.length} ملفات)` : ''}`}
+              </Button>
             </form>
           </Card>
-          <Card title="2. رفع نموذج الإجابة" subtitle="ارفع نموذج الإجابة المرجعي PDF أو DOCX أو TXT أو صورة ليُبنى مفتاح التصحيح تلقائياً.">
+          <Card title="2. رفع نموذج الإجابة" subtitle="ارفع نموذج الإجابة المرجعي PDF أو DOCX أو TXT أو عدة صور معاً.">
             <form className="form-stack" onSubmit={(event) => { event.preventDefault(); uploadDocument('MODEL_ANSWER') }}>
-              <Field label="ملف نموذج الإجابة"><input id="model-answer-file" type="file" accept=".pdf,.docx,.txt,image/*" onChange={(e) => setModelAnswer(e.target.files?.[0] || null)} required /></Field>
-              <Button type="submit" disabled={!modelAnswer || busy === 'MODEL_ANSWER'}>{busy === 'MODEL_ANSWER' ? 'جارٍ الرفع...' : 'رفع نموذج الإجابة'}</Button>
+              <Field label="ملف أو صور نموذج الإجابة" hint="يمكنك اختيار أكثر من صورة بالمرة الواحدة ليتم دمجها مرتّبة.">
+                <input id="model-answer-file" type="file" accept=".pdf,.docx,.txt,image/*" multiple onChange={(e) => { appendDocFiles(setModelAnswers, e.target.files); e.target.value = '' }} />
+              </Field>
+              {modelAnswers.length > 0 && (
+                <div className="file-chip-list">
+                  {modelAnswers.map((f, idx) => (
+                    <span className="file-chip" key={`${f.name}-${idx}`}>
+                      {idx + 1}. {f.name}
+                      <button type="button" onClick={() => setModelAnswers((cur) => cur.filter((_, i) => i !== idx))}>×</button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <Button type="submit" disabled={!modelAnswers.length || busy === 'MODEL_ANSWER'}>
+                {busy === 'MODEL_ANSWER' ? 'جارٍ الرفع والحفظ...' : `رفع وحفظ نموذج الإجابة${modelAnswers.length > 1 ? ` (${modelAnswers.length} ملفات)` : ''}`}
+              </Button>
             </form>
           </Card>
         </div>
@@ -979,7 +1078,7 @@ function ExamDocumentsPanel({ examId, user, notify, onChanged, onGoToQuestions }
                     <div className="inline-actions">
                       <label className="inline-mark-field">
                         <span>الدرجة:</span>
-                        <input type="number" min="0.25" step="0.25" value={q.max_marks} onChange={(e) => updateDraft(idx, { max_marks: e.target.value })} />
+                        <input type="number" min="0.01" step="any" value={q.max_marks} onChange={(e) => updateDraft(idx, { max_marks: e.target.value })} />
                       </label>
                       <Button size="sm" variant="danger-ghost" onClick={() => setDrafts((cur) => cur.filter((_, i) => i !== idx))}>حذف</Button>
                     </div>
@@ -1179,6 +1278,10 @@ export default function ExamWorkspace({ examId, user, onBack, notify, initialShe
   const [tab, setTab] = useState(initialSheetId ? 'sheets' : 'overview')
   const [sheetId, setSheetId] = useState(initialSheetId || null)
   const [loading, setLoading] = useState(true)
+  const [editOpen, setEditOpen] = useState(false)
+  const [editForm, setEditForm] = useState({ title: '', subject_name: '', exam_date: '', total_marks: '' })
+  const [savingExam, setSavingExam] = useState(false)
+  const [editError, setEditError] = useState('')
   const [error, setError] = useState('')
 
   const load = useCallback(async () => {
@@ -1188,6 +1291,38 @@ export default function ExamWorkspace({ examId, user, onBack, notify, initialShe
     finally { setLoading(false) }
   }, [examId])
   useEffect(() => { load() }, [load])
+
+  const openEditExam = () => {
+    if (!exam) return
+    setEditForm({
+      title: exam.Title || '',
+      subject_name: exam.SubjectName || '',
+      exam_date: exam.ExamDate ? String(exam.ExamDate).slice(0, 10) : '',
+      total_marks: String(exam.TotalMarks ?? ''),
+    })
+    setEditError('')
+    setEditOpen(true)
+  }
+
+  const saveEditExam = async (event) => {
+    event.preventDefault()
+    setSavingExam(true); setEditError('')
+    try {
+      await api(`/academic/exams/${examId}`, {
+        method: 'PATCH',
+        body: {
+          title: editForm.title.trim(),
+          subject_name: editForm.subject_name.trim(),
+          exam_date: editForm.exam_date || null,
+          total_marks: Number(editForm.total_marks),
+        },
+      })
+      setEditOpen(false)
+      notify(`✓ تم حفظ تعديلات الاختبار (الدرجة الكلية: ${formatNumber(Number(editForm.total_marks))}) بنجاح.`, 'success')
+      await load()
+    } catch (err) { setEditError(err.message) }
+    finally { setSavingExam(false) }
+  }
 
   const openSheet = (id) => { setSheetId(id); setTab('review') }
   const tabs = [
@@ -1247,7 +1382,11 @@ export default function ExamWorkspace({ examId, user, onBack, notify, initialShe
               ))}
             </div>
           </Card>
-          <Card title="ملخص الاختبار" subtitle="بيانات محفوظة في قاعدة البيانات.">
+          <Card
+            title="ملخص الاختبار"
+            subtitle="بيانات محفوظة في قاعدة البيانات."
+            action={user?.role_name !== 'Reviewer' ? <Button size="sm" variant="secondary" onClick={openEditExam}>✎ تعديل الاختبار والدرجة</Button> : null}
+          >
             <div className="detail-list">
               <div><span>اسم المادة</span><strong>{exam.SubjectName}</strong></div>
               <div><span>المقرر المرتبط</span><strong>{exam.CourseName ? `${exam.CourseCode} — ${exam.CourseName}` : 'اختبار مستقل'}</strong></div>
@@ -1263,6 +1402,24 @@ export default function ExamWorkspace({ examId, user, onBack, notify, initialShe
       {tab === 'enrollments' && <EnrollmentTab examId={examId} user={user} notify={notify} onChanged={load} />}
       {tab === 'sheets' && <SheetsTab examId={examId} exam={exam} user={user} notify={notify} onOpenSheet={openSheet} onChanged={load} />}
       {tab === 'results' && <ResultsTab examId={examId} user={user} notify={notify} onOpenSheet={openSheet} />}
+
+      {editOpen && (
+        <Modal title="تعديل بيانات الاختبار" subtitle="يمكنك تعديل اسم الاختبار والمادة والتاريخ والدرجة الكلية (مثل 40 أو 100)." onClose={() => setEditOpen(false)}>
+          <form className="form-stack" onSubmit={saveEditExam}>
+            {editError && <Alert tone="danger">{editError}</Alert>}
+            <Field label="اسم الاختبار"><input required minLength="2" maxLength="200" value={editForm.title} onChange={(e) => setEditForm({ ...editForm, title: e.target.value })} /></Field>
+            <Field label="المادة / اسم المقرر"><input required minLength="2" maxLength="200" value={editForm.subject_name} onChange={(e) => setEditForm({ ...editForm, subject_name: e.target.value })} /></Field>
+            <div className="form-row">
+              <Field label="تاريخ الاختبار"><input type="date" value={editForm.exam_date} onChange={(e) => setEditForm({ ...editForm, exam_date: e.target.value })} /></Field>
+              <Field label="الدرجة الكلية"><input required type="number" min="0.01" step="any" value={editForm.total_marks} onChange={(e) => setEditForm({ ...editForm, total_marks: e.target.value })} placeholder="مثال: 40 أو 100" /></Field>
+            </div>
+            <div className="form-actions">
+              <Button type="button" variant="secondary" onClick={() => setEditOpen(false)}>إلغاء</Button>
+              <Button type="submit" disabled={savingExam}>{savingExam ? 'جارٍ الحفظ...' : '✓ حفظ التعديلات'}</Button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   )
 }
