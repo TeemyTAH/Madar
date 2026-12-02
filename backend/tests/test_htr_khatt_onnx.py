@@ -3,6 +3,8 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from PIL import Image
+
 from ai_engine.htr.engine import ArabicHTREngine
 
 
@@ -38,3 +40,18 @@ def test_bundled_khatt_onnx_runs_on_madar_golden_lines_and_routes_them_to_review
     assert errors == 1
     assert characters == 24
     assert errors / characters < 0.05
+
+
+def test_page_segmentation_does_not_split_a_handwritten_arabic_terminal_stroke():
+    project_root = Path(__file__).resolve().parents[2]
+    images = project_root / "ai_engine" / "htr" / "dataset" / "golden_test" / "images"
+    first_line = Image.open(images / "line_001.png").convert("RGB")
+    second_line = Image.open(images / "line_002.png").convert("RGB")
+    page = Image.new("RGB", (1000, 500), "white")
+    page.paste(first_line, (200, 80))
+    page.paste(second_line, (150, 250))
+
+    result = ArabicHTREngine(threads=2).recognize_page(page)
+
+    assert result["line_count"] == 2
+    assert result["needs_review"] is True

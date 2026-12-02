@@ -181,7 +181,11 @@ def find_rules(ink: np.ndarray, min_len: float = 0.05, cross: int = 5, text_h: f
     letter is not cut in two."""
     h, w = ink.shape
     u8 = ink.astype(np.uint8)
-    lh = max(40, int(min_len * w), int(3.0 * text_h))  # > a handwritten T crossbar (~2.3)
+    # A 3x text-height threshold can misclassify long Arabic terminal strokes as
+    # printed underlines, then split one handwritten sentence into separate lines.
+    # Real field/table rules span several word heights; require a wider run before
+    # using a horizontal stroke as a page separator.
+    lh = max(40, int(min_len * w), int(4.5 * text_h))
     lv = max(40, int(min_len * h), int(2.5 * text_h))
     # Horizontal: pieces from 5% of the width, then collinear pieces joined (faint printed
     # lines break up when thresholded), and only joined rules of at least lh kept.
