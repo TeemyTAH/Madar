@@ -6,23 +6,42 @@ from backend.app.services.grading_service import (
     GradingConfigurationError,
     GradingConflictError,
     GradingNotFoundError,
+    GradingProcessingError,
     GradingService,
 )
 from backend.app.services.htr_service import HTRService
+from backend.app.services.htr_runtime import HTRRuntimeUnavailable, get_htr_engine
 
 router = APIRouter(prefix="/grading", tags=["AI Grading"])
 
 
-def _get_optional_htr_service(request: Request, manager) -> HTRService | None:
-    engine = getattr(request.app.state, "htr_engine", None)
-    if engine is None:
-        try:
-            from ai_engine.htr.engine import ArabicHTREngine
-            engine = ArabicHTREngine()
-            request.app.state.htr_engine = engine
-        except Exception:
-            return None
-    return HTRService(manager, engine=engine)
+def _get_optional_htr_service(request: Request, manager, *, answer_sheet_id: int | None = None,
+                              exam_id: int | None = None) -> HTRService | None:
+    """Load OCR only for grading jobs that contain uploaded page images."""
+    with manager.connection() as conn:
+        if answer_sheet_id is not None:
+            has_pages = conn.execute(
+                "SELECT 1 FROM AnswerPages WHERE AnswerSheetId=? LIMIT 1", (answer_sheet_id,)
+            ).fetchone() is not None
+        elif exam_id is not None:
+            has_pages = conn.execute(
+                """SELECT 1 FROM AnswerPages P
+                   JOIN AnswerSheets S ON S.AnswerSheetId=P.AnswerSheetId
+                   JOIN ExamStudents ES ON ES.ExamStudentId=S.ExamStudentId
+                   WHERE ES.ExamId=? LIMIT 1""",
+                (exam_id,),
+            ).fetchone() is not None
+        else:
+            has_pages = False
+    if not has_pages:
+        return None
+    try:
+        return HTRService(manager, engine=get_htr_engine(request.app))
+    except HTRRuntimeUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر تشغيل محرك قراءة الكتابة العربية. راجع سجلات Backend وتأكد من تثبيت onnxruntime ووجود ملفات النموذج.",
+        ) from exc
 
 
 def _check_teacher_owns_exam(manager, exam_id: int, request: Request) -> None:
@@ -111,9 +130,10 @@ def grade_answer_sheet(
             ).fetchone()
         if row is not None:
             auto_extract_exam_questions_if_needed(
-                manager, int(row["ExamId"]), int(actor["UserId"]), htr_engine=getattr(request.app.state, "htr_engine", None)
+                manager, int(row["ExamId"]), int(actor["UserId"]),
+                htr_engine=getattr(request.app.state, "htr_engine", None), app=request.app,
             )
-    htr_service = _get_optional_htr_service(request, manager)
+    htr_service = _get_optional_htr_service(request, manager, answer_sheet_id=answer_sheet_id)
     try:
         return GradingService(manager).grade_answer_sheet(
             answer_sheet_id, htr_service=htr_service, force_ocr=force_ocr
@@ -124,6 +144,8 @@ def grade_answer_sheet(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except GradingConfigurationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GradingProcessingError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Sheet grading failed") from exc
 
@@ -144,9 +166,10 @@ def grade_exam(
     actor = getattr(request.state, "current_user", None)
     if actor:
         auto_extract_exam_questions_if_needed(
-            manager, exam_id, int(actor["UserId"]), htr_engine=getattr(request.app.state, "htr_engine", None)
+            manager, exam_id, int(actor["UserId"]),
+            htr_engine=getattr(request.app.state, "htr_engine", None), app=request.app,
         )
-    htr_service = _get_optional_htr_service(request, manager)
+    htr_service = _get_optional_htr_service(request, manager, exam_id=exam_id)
     try:
         return GradingService(manager).grade_exam(
             exam_id, htr_service=htr_service, force_ocr=force_ocr
@@ -157,6 +180,8 @@ def grade_exam(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except GradingConfigurationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GradingProcessingError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Exam batch grading failed") from exc
 

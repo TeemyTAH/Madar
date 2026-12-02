@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from typing import Any
@@ -8,6 +9,8 @@ from typing import Any
 from backend.app.database.database_manager import DatabaseManager
 from backend.app.services.processing_runs import ProcessingRunTracker, refresh_answer_sheet_status
 from backend.app.services.rubric_evaluator import KeywordEvidenceEvaluator, RubricEvaluator
+
+logger = logging.getLogger(__name__)
 
 
 class GradingServiceError(RuntimeError):
@@ -23,6 +26,10 @@ class GradingConflictError(GradingServiceError):
 
 
 class GradingConfigurationError(GradingServiceError):
+    pass
+
+
+class GradingProcessingError(GradingServiceError):
     pass
 
 
@@ -183,6 +190,7 @@ class GradingService:
         return self._persist_deterministic(
             answer, score=score, explanation=explanation,
             method="deterministic-choice-v1",
+            needs_review=bool(answer["NeedsOcrReview"]),
         )
 
     def _evaluate_accepted_text(self, answer, accepted: list[Any]) -> dict[str, Any]:
@@ -219,7 +227,7 @@ class GradingService:
             score=score,
             explanation=explanation,
             method="deterministic-accepted-answer-v1",
-            needs_review=not matched,
+            needs_review=(not matched) or bool(answer["NeedsOcrReview"]),
         )
 
     def _evaluate_rubric(self, answer, criteria: list[Any]) -> dict[str, Any]:
@@ -447,9 +455,6 @@ class GradingService:
         """Run HTR on linked regions or full uploaded pages and map answers to exam questions."""
         from backend.app.services.document_parser import split_numbered_blocks
 
-        if htr_service is None:
-            return {"pages_scanned": 0, "ocr_text": "", "ocr_errors": []}
-
         with self.manager.connection() as conn:
             pages = conn.execute(
                 "SELECT PageId, PageNumber FROM AnswerPages WHERE AnswerSheetId=? ORDER BY PageNumber, PageId",
@@ -476,6 +481,10 @@ class GradingService:
 
         if not pages or not answers:
             return {"pages_scanned": 0, "ocr_text": "", "ocr_errors": []}
+        if htr_service is None:
+            raise GradingProcessingError(
+                "تعذر بدء OCR رغم وجود صور إجابات؛ لم يتم احتساب درجات لهذه الورقة."
+            )
 
         ocr_errors: list[str] = []
         unmapped_needing_ocr: list[Any] = []
@@ -495,12 +504,31 @@ class GradingService:
                 if force_ocr or not has_response:
                     try:
                         res = htr_service.recognize_answer(ans_id)
+                        if not str(res.get("text") or "").strip():
+                            ocr_errors.append(
+                                f"س{ans['QuestionNumber']}: لم يتمكن OCR من قراءة الإجابة؛ يلزم فحصها يدوياً."
+                            )
+                            continue
                         if ans["QuestionType"] in {"MULTIPLE_CHOICE", "TRUE_FALSE"} and res.get("text"):
-                            self._apply_extracted_choice(ans_id, int(ans["QuestionId"]), str(res["text"]))
-                    except Exception as exc:
-                        ocr_errors.append(f"س{ans['QuestionNumber']}: {exc}")
+                            self._apply_extracted_choice(
+                                ans_id,
+                                int(ans["QuestionId"]),
+                                str(res["text"]),
+                                needs_review=bool(res.get("needs_review", True)),
+                            )
+                    except Exception:
+                        logger.exception("HTR failed for answer %s", ans_id)
+                        ocr_errors.append(
+                            f"س{ans['QuestionNumber']}: فشلت معالجة صورة الإجابة؛ راجع سجلات Backend."
+                        )
             elif force_ocr or not has_response:
                 unmapped_needing_ocr.append(ans)
+
+        if ocr_errors:
+            raise GradingProcessingError(
+                "تعذر استخراج النص من صفحة أو أكثر؛ أُوقف التصحيح لتجنب احتساب درجات على إجابات لم تُقرأ. "
+                + "؛ ".join(ocr_errors)
+            )
 
         if not unmapped_needing_ocr:
             return {"pages_scanned": 0, "ocr_text": "", "ocr_errors": ocr_errors}
@@ -514,10 +542,23 @@ class GradingService:
                 text = str(page_res.get("text") or "").strip()
                 if text:
                     page_texts.append(text)
+                else:
+                    ocr_errors.append(
+                        f"صفحة {page['PageNumber']}: لم يعثر OCR على كتابة قابلة للقراءة؛ يلزم فحص الصورة يدوياً."
+                    )
                 if page_res.get("confidence_percent") is not None:
                     confidences.append(float(page_res["confidence_percent"]))
-            except Exception as exc:
-                ocr_errors.append(f"صفحة {page['PageNumber']}: {exc}")
+            except Exception:
+                logger.exception("HTR failed for answer page %s", page["PageId"])
+                ocr_errors.append(
+                    f"صفحة {page['PageNumber']}: فشلت معالجة الصورة؛ راجع سجلات Backend."
+                )
+
+        if ocr_errors:
+            raise GradingProcessingError(
+                "تعذر استخراج النص من صفحة أو أكثر؛ أُوقف التصحيح لتجنب احتساب درجات على إجابات لم تُقرأ. "
+                + "؛ ".join(ocr_errors)
+            )
 
         combined_text = "\n".join(page_texts).strip()
         if not combined_text:
@@ -526,6 +567,7 @@ class GradingService:
         avg_conf = round(min(confidences), 2) if confidences else 0.0
         numbered = split_numbered_blocks(combined_text)
         raw_lines = [line.strip() for line in combined_text.splitlines() if line.strip()]
+
 
         # If HTR did not detect clear question numbers, distribute text cleanly across questions
         fallback_chunks: list[str] = []
@@ -545,6 +587,7 @@ class GradingService:
             else:
                 fallback_chunks = list(raw_lines)
 
+        unmapped_question_numbers: list[int] = []
         with self.manager.connection() as conn:
             for idx, ans in enumerate(unmapped_needing_ocr):
                 ans_id = int(ans["AnswerId"])
@@ -556,6 +599,7 @@ class GradingService:
                     extracted = fallback_chunks[idx]
 
                 if not extracted:
+                    unmapped_question_numbers.append(q_num)
                     continue
 
                 if q_type in {"MULTIPLE_CHOICE", "TRUE_FALSE"}:
@@ -566,10 +610,11 @@ class GradingService:
                     choice_id = self._match_extracted_choice(extracted, list(choices))
                     conn.execute(
                         """UPDATE QuestionAnswers
-                           SET ExtractedText=?, SelectedChoiceId=COALESCE(?, SelectedChoiceId),
+                           SET ExtractedText=?, SelectedChoiceId=?,
                                OcrConfidence=?, NeedsOcrReview=?, IsEmptyAnswer=0, UpdatedAt=CURRENT_TIMESTAMP
                            WHERE AnswerId=? AND IsApproved=0""",
-                        (extracted, choice_id, avg_conf, 1 if choice_id is None else 0, ans_id),
+                        (extracted, choice_id, avg_conf,
+                         1 if choice_id is None or avg_conf < 60 else 0, ans_id),
                     )
                 else:
                     conn.execute(
@@ -580,20 +625,29 @@ class GradingService:
                         (extracted, avg_conf, 1 if avg_conf < 60 else 0, ans_id),
                     )
 
+        if unmapped_question_numbers:
+            missing_questions = "، ".join(str(number) for number in unmapped_question_numbers)
+            raise GradingProcessingError(
+                f"لم يمكن ربط النص المستخرج بالأسئلة {missing_questions}؛ أُوقف التصحيح لتجنب درجات غير موثوقة."
+            )
+
         return {"pages_scanned": len(pages), "ocr_text": combined_text, "ocr_errors": ocr_errors}
 
-    def _apply_extracted_choice(self, answer_id: int, question_id: int, text: str) -> None:
+    def _apply_extracted_choice(
+        self, answer_id: int, question_id: int, text: str, *, needs_review: bool = True
+    ) -> None:
         with self.manager.connection() as conn:
             choices = conn.execute(
                 "SELECT ChoiceId, ChoiceLabel, ChoiceText, IsCorrect FROM QuestionChoices WHERE QuestionId=? ORDER BY SortOrder",
                 (question_id,),
             ).fetchall()
             choice_id = self._match_extracted_choice(text, list(choices))
-            if choice_id is not None:
-                conn.execute(
-                    "UPDATE QuestionAnswers SET SelectedChoiceId=?, NeedsOcrReview=0, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=? AND IsApproved=0",
-                    (choice_id, answer_id),
-                )
+            conn.execute(
+                """UPDATE QuestionAnswers
+                   SET SelectedChoiceId=?, NeedsOcrReview=?, UpdatedAt=CURRENT_TIMESTAMP
+                   WHERE AnswerId=? AND IsApproved=0""",
+                (choice_id, int(needs_review or choice_id is None), answer_id),
+            )
 
     def grade_answer_sheet(
         self,

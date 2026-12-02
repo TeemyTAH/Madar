@@ -21,6 +21,7 @@ from ai_engine.image_processing.processor import (
 from backend.app.core.security import require_roles
 from backend.app.services.processing_runs import utc_now
 from backend.app.services.academic_service import ensure_answer_rows
+from backend.app.services.htr_runtime import HTRRuntimeUnavailable, get_htr_engine
 
 
 router = APIRouter(prefix="/uploads", tags=["Uploads"])
@@ -442,6 +443,7 @@ def auto_extract_exam_questions_if_needed(
     exam_id: int,
     actor_user_id: int,
     htr_engine=None,
+    app=None,
 ) -> int:
     """If an exam has 0 questions but has uploaded ExamDocuments, extract and save questions automatically."""
     from backend.app.schemas.academic import BulkQuestionCreate
@@ -482,6 +484,31 @@ def auto_extract_exam_questions_if_needed(
             if text.strip():
                 parts.append(text.strip())
         return "\n\n".join(parts)
+
+    def _read_doc(doc_row) -> str:
+        nonlocal htr_engine
+        if doc_row is None:
+            return ""
+        file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
+        try:
+            file_path.relative_to(allowed_root)
+        except ValueError:
+            return ""
+        if not file_path.is_file():
+            return ""
+        text, _ = extract_text_from_file(file_path, htr_engine=htr_engine)
+        if not text.strip() and file_path.suffix.lower() in {
+            ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"
+        } and app is not None:
+            try:
+                htr_engine = htr_engine or get_htr_engine(app)
+            except HTRRuntimeUnavailable as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="الملف المصور لا يحتوي نصاً رقمياً وتعذر تشغيل OCR لاستخراج الأسئلة.",
+                ) from exc
+            text, _ = extract_text_from_file(file_path, htr_engine=htr_engine)
+        return text
 
     exam_text = _read_docs(exam_docs)
     model_text = _read_docs(model_docs)
@@ -621,6 +648,15 @@ def upload_student_text_document(
 
         htr_engine = getattr(request.app.state, "htr_engine", None)
         extracted_text, extraction_method = extract_text_from_file(stored_path, htr_engine=htr_engine)
+        if not extracted_text.strip() and suffix == ".pdf":
+            try:
+                htr_engine = get_htr_engine(request.app)
+            except HTRRuntimeUnavailable as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="ملف PDF لا يحتوي نصاً رقمياً وتعذر تشغيل OCR لقراءة صفحاته المصورة.",
+                ) from exc
+            extracted_text, extraction_method = extract_text_from_file(stored_path, htr_engine=htr_engine)
         if not extracted_text.strip():
             raise HTTPException(status_code=422, detail="لم يتم العثور على نص مقروء داخل ملف إجابة الطالب.")
 
@@ -647,7 +683,7 @@ def upload_student_text_document(
 
         # Auto-extract questions from uploaded Exam Paper / Model Answer if exam has 0 questions yet.
         auto_extracted_questions = auto_extract_exam_questions_if_needed(
-            manager, exam_id, int(actor["UserId"]), htr_engine=htr_engine
+            manager, exam_id, int(actor["UserId"]), htr_engine=htr_engine, app=request.app
         )
 
         with manager.connection() as conn:
@@ -755,7 +791,9 @@ def upload_answer_document(
                 "SELECT ExamId FROM ExamStudents WHERE ExamStudentId=?", (exam_student_id,)
             ).fetchone()
         if exam_row is not None:
-            auto_extract_exam_questions_if_needed(manager, int(exam_row["ExamId"]), int(actor["UserId"]))
+            auto_extract_exam_questions_if_needed(
+                manager, int(exam_row["ExamId"]), int(actor["UserId"]), app=request.app
+            )
             with manager.connection() as conn:
                 ensure_answer_rows(conn, answer_sheet_id)
         _populate_sheet_from_extracted_text(manager, answer_sheet_id, digital_text)
@@ -1179,15 +1217,9 @@ def extract_exam_questions(
     model_docs = _select_docs_for_type(docs, "MODEL_ANSWER")
 
     htr_engine = getattr(request.app.state, "htr_engine", None)
-    if htr_engine is None:
-        try:
-            from ai_engine.htr.engine import ArabicHTREngine
-            htr_engine = ArabicHTREngine()
-            request.app.state.htr_engine = htr_engine
-        except Exception:
-            htr_engine = None
 
     allowed_root = (manager.storage_dir / "exam_documents").resolve()
+
 
     def _safe_extract_group(doc_rows: list) -> tuple[str, str]:
         if not doc_rows:
@@ -1208,6 +1240,31 @@ def extract_exam_questions(
             if method:
                 methods.append(method)
         return "\n\n".join(parts), (methods[0] if len(set(methods)) == 1 else "+".join(dict.fromkeys(methods)) or "none")
+
+    def _safe_extract(doc_row) -> tuple[str, str]:
+        nonlocal htr_engine
+        if doc_row is None:
+            return "", "none"
+        file_path = (manager.base_dir / str(doc_row["StoredPath"])).resolve()
+        try:
+            file_path.relative_to(allowed_root)
+        except ValueError:
+            return "", "invalid_path"
+        if not file_path.is_file():
+            return "", "missing_file"
+        extracted, method = extract_text_from_file(file_path, htr_engine=htr_engine)
+        if not extracted.strip() and file_path.suffix.lower() in {
+            ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"
+        }:
+            try:
+                htr_engine = htr_engine or get_htr_engine(request.app)
+            except HTRRuntimeUnavailable as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="الملف المصور لا يحتوي نصاً رقمياً وتعذر تشغيل OCR لاستخراج الأسئلة.",
+                ) from exc
+            extracted, method = extract_text_from_file(file_path, htr_engine=htr_engine)
+        return extracted, method
 
     exam_text, exam_method = _safe_extract_group(exam_docs)
     model_text, model_method = _safe_extract_group(model_docs)
