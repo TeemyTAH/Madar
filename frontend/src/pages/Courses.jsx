@@ -3,7 +3,23 @@ import { api } from '../lib/api'
 import { formatDate, formatNumber } from '../lib/format'
 import { Alert, Button, Card, Empty, Field, Loading, Modal, PageTitle } from '../components/common'
 
-const blankCourse = { course_code: '', course_name: '', description: '', academic_year: '', semester: '' }
+const ACADEMIC_YEARS = [
+  '2024 / 2025',
+  '2025 / 2026',
+  '2026 / 2027',
+  '2027 / 2028',
+  '2028 / 2029',
+  '2029 / 2030',
+]
+
+const SEMESTERS = [
+  'الفصل الأول',
+  'الفصل الثاني',
+  'الفصل الثالث',
+  'الفصل الصيفي',
+]
+
+const blankCourse = { course_code: '', course_name: '', description: '', academic_year: '2026 / 2027', semester: 'الفصل الأول' }
 
 export default function Courses({ user, notify, onOpenExam }) {
   const [courses, setCourses] = useState([])
@@ -241,8 +257,24 @@ export default function Courses({ user, notify, onOpenExam }) {
               <Field label="اسم المقرر"><input required minLength="2" maxLength="200" value={form.course_name} onChange={(event) => setForm({ ...form, course_name: event.target.value })} placeholder="مثال: مهارات اللغة العربية" /></Field>
             </div>
             <div className="form-row">
-              <Field label="العام الدراسي"><input value={form.academic_year} onChange={(event) => setForm({ ...form, academic_year: event.target.value })} placeholder="2026 / 2027" /></Field>
-              <Field label="الفصل الدراسي"><input value={form.semester} onChange={(event) => setForm({ ...form, semester: event.target.value })} placeholder="الفصل الأول" /></Field>
+              <Field label="العام الدراسي">
+                <select value={form.academic_year} onChange={(event) => setForm({ ...form, academic_year: event.target.value })}>
+                  <option value="">اختر العام الدراسي</option>
+                  {form.academic_year && !ACADEMIC_YEARS.includes(form.academic_year) && (
+                    <option value={form.academic_year}>{form.academic_year}</option>
+                  )}
+                  {ACADEMIC_YEARS.map((yr) => <option key={yr} value={yr}>{yr}</option>)}
+                </select>
+              </Field>
+              <Field label="الفصل الدراسي">
+                <select value={form.semester} onChange={(event) => setForm({ ...form, semester: event.target.value })}>
+                  <option value="">اختر الفصل الدراسي</option>
+                  {form.semester && !SEMESTERS.includes(form.semester) && (
+                    <option value={form.semester}>{form.semester}</option>
+                  )}
+                  {SEMESTERS.map((sem) => <option key={sem} value={sem}>{sem}</option>)}
+                </select>
+              </Field>
             </div>
             <Field label="وصف المقرر"><textarea rows="3" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder="وصف مختصر للمقرر (اختياري)" /></Field>
             <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setCourseModal(false)}>إلغاء</Button><Button type="submit" disabled={saving}>{saving ? 'جارٍ الحفظ...' : 'حفظ المقرر'}</Button></div>

@@ -1,7 +1,7 @@
 import { formatDate, formatNumber } from '../lib/format'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import { Alert, Button, Card, Empty, Field, Loading, Modal, PageTitle } from '../components/common'
+import { Alert, Button, Card, DateSelect, Empty, Field, Loading, Modal, PageTitle } from '../components/common'
 
 const emptyExam = { title: '', subject_name: '', course_id: '', exam_date: '', total_marks: '100' }
 
@@ -134,7 +134,7 @@ export default function Exams({ user, onOpenExam, notify }) {
             </Field>
             <Field label="المادة / اسم المقرر"><input required minLength="2" maxLength="200" readOnly={Boolean(form.course_id)} value={form.subject_name} onChange={(e) => setForm({ ...form, subject_name: e.target.value })} placeholder="مثال: اللغة العربية" /></Field>
             <div className="form-row">
-              <Field label="تاريخ الاختبار"><input type="date" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} /></Field>
+              <Field label="تاريخ الاختبار"><DateSelect value={form.exam_date} onChange={(val) => setForm({ ...form, exam_date: val })} /></Field>
               <Field label="الدرجة الكلية"><input required type="number" min="0.01" step="any" value={form.total_marks} onChange={(e) => setForm({ ...form, total_marks: e.target.value })} placeholder="مثال: 40 أو 100" /></Field>
             </div>
             <div className="form-row">
