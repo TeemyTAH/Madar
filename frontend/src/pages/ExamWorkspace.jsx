@@ -1,7 +1,7 @@
 import { formatDate, formatNumber } from '../lib/format'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, downloadFile } from '../lib/api'
-import { Alert, Button, Card, Empty, Field, Loading, Modal, Status } from '../components/common'
+import { Alert, Button, Card, DateSelect, Empty, Field, Loading, Modal, Status } from '../components/common'
 import SheetReview from './SheetReview'
 
 const typeLabels = {
@@ -1410,7 +1410,7 @@ export default function ExamWorkspace({ examId, user, onBack, notify, initialShe
             <Field label="اسم الاختبار"><input required minLength="2" maxLength="200" value={editForm.title} onChange={(e) => setEditForm({ ...editForm, title: e.target.value })} /></Field>
             <Field label="المادة / اسم المقرر"><input required minLength="2" maxLength="200" value={editForm.subject_name} onChange={(e) => setEditForm({ ...editForm, subject_name: e.target.value })} /></Field>
             <div className="form-row">
-              <Field label="تاريخ الاختبار"><input type="date" value={editForm.exam_date} onChange={(e) => setEditForm({ ...editForm, exam_date: e.target.value })} /></Field>
+              <Field label="تاريخ الاختبار"><DateSelect value={editForm.exam_date} onChange={(val) => setEditForm({ ...editForm, exam_date: val })} /></Field>
               <Field label="الدرجة الكلية"><input required type="number" min="0.01" step="any" value={editForm.total_marks} onChange={(e) => setEditForm({ ...editForm, total_marks: e.target.value })} placeholder="مثال: 40 أو 100" /></Field>
             </div>
             <div className="form-actions">

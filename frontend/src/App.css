@@ -577,4 +577,15 @@ td strong { color: #263f52; font-size: 10px; font-weight: 600; }
   color: #096f5b; font-size: 11px; font-weight: 600; animation: toastIn .2s ease;
 }
 
+.date-select-group {
+  display: grid; grid-template-columns: 0.8fr 1.35fr 0.95fr auto; gap: 6px; align-items: stretch;
+}
+.date-select-group select { min-width: 0; padding-inline: 7px; font-size: 11px; }
+.date-quick-btn {
+  padding: 0 10px; border-radius: 8px; border: 1px solid #cfe7e3; background: #eef9f7;
+  color: #0c786e; font-size: 10px; font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.date-quick-btn:hover { background: #dff4f0; border-color: var(--teal); }
+@media (max-width: 600px) { .date-select-group { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
 
