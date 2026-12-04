@@ -7,18 +7,18 @@ from pathlib import Path
 from ai_engine.htr.reference.page import DEFAULT_DET
 
 
-def test_bundled_htr_configuration_matches_expected_model_dimensions():
+def test_default_htr_uses_the_validated_khatt_handwriting_model():
     root = Path(__file__).resolve().parents[2]
-    config_path = root / "ai_engine" / "htr" / "models" / "ar.json"
-    model_path = root / "ai_engine" / "htr" / "models" / "ar.onnx"
+    config_path = root / "ai_engine" / "htr" / "models" / "arabicocr_khatt.json"
+    model_path = root / "ai_engine" / "htr" / "models" / "arabicocr_khatt.onnx"
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    assert len(config["charset"]) == 50
-    assert config["height"] == 64
-    assert config["downsample"] == 4
+    assert config["model_name"] == "ArabicOCR-KHATT-CTC-ONNX"
+    assert config["height"] == 96
+    assert config["input_width"] == 1536
     assert config["script"] == "arabic"
-    assert config["rtl"] is True
+    assert config["reading_order_rtl"] is True
     assert model_path.is_file()
-    assert len(hashlib.sha256(model_path.read_bytes()).hexdigest()) == 64
+    assert hashlib.sha256(model_path.read_bytes()).hexdigest() == config["model_sha256"]
 
 
 def test_default_text_detector_path_points_to_bundled_detector():
@@ -39,8 +39,6 @@ def test_arabic_khatt_model_assets_are_pinned_and_existing_baseline_is_kept():
     assert model_path.is_file()
     assert language_model_path.is_file()
     assert (model_dir / "FIXFIPS_MIT_LICENSE.txt").is_file()
-    assert (model_dir / "ar.onnx").is_file()
-    assert (model_dir / "ar.json").is_file()
     assert config["height"] == 96
     assert config["input_width"] == 1536
     assert config["output_layout"] == "TBC"

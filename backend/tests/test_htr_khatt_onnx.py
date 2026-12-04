@@ -55,3 +55,24 @@ def test_page_segmentation_does_not_split_a_handwritten_arabic_terminal_stroke()
 
     assert result["line_count"] == 2
     assert result["needs_review"] is True
+
+
+def test_page_pipeline_keeps_the_validated_handwriting_model_as_default():
+    project_root = Path(__file__).resolve().parents[2]
+    golden_root = project_root / "ai_engine" / "htr" / "dataset" / "golden_test"
+    with (golden_root / "labels.csv").open(encoding="utf-8-sig", newline="") as manifest:
+        samples = list(csv.DictReader(manifest))
+
+    engine = ArabicHTREngine(threads=2)
+    errors = 0
+    characters = 0
+    for sample in samples:
+        result = engine.recognize_page(golden_root / sample["image_path"])
+        errors += _edit_distance(result["text"].replace("\n", ""), sample["ground_truth"])
+        characters += len(sample["ground_truth"])
+        assert result["model_name"] == "ArabicOCR-KHATT-CTC-ONNX"
+        assert result["line_count"] == 1
+        assert result["needs_review"] is True
+
+    assert errors == 0
+    assert characters == 24

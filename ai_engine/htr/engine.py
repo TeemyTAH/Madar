@@ -14,6 +14,7 @@ from .reference.decode import beam_search
 from .reference.text import from_output, from_visual
 
 
+
 class _CharacterBigramLM:
     """Small adapter for the bundled character bigram model."""
 
@@ -65,20 +66,10 @@ class ArabicHTREngine:
     ) -> None:
         model_dir = Path(__file__).resolve().parent / "models"
         if model_path is None:
-            preferred_model = model_dir / "arabicocr_khatt.onnx"
-            if preferred_model.is_file():
-                model_path = preferred_model
-                config_path = config_path or model_dir / "arabicocr_khatt.json"
-            else:
-                model_path = model_dir / "ar.onnx"
-                config_path = config_path or model_dir / "ar.json"
+            model_path = model_dir / "arabicocr_khatt.onnx"
+            config_path = config_path or model_dir / "arabicocr_khatt.json"
         elif config_path is None:
-            default_config = (
-                "arabicocr_khatt.json"
-                if Path(model_path).name == "arabicocr_khatt.onnx"
-                else "ar.json"
-            )
-            config_path = model_dir / default_config
+            config_path = Path(model_path).with_suffix(".json")
 
         self.model_path = Path(model_path).expanduser().resolve()
         self.config_path = Path(config_path).expanduser().resolve()
@@ -196,9 +187,6 @@ class ArabicHTREngine:
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise HTRConfigurationError(f"Invalid HTR language model: {exc}") from exc
         self._detector: Any | None = None
-        self.ppocr_rec_path = model_dir / "ppocr_arabic_rec.onnx"
-        self.ppocr_dict_path = model_dir / "ppocr_arabic_dict.txt"
-        self._ppocr_recognizer: Any | None = None
 
     def preprocess_line(self, source: str | Path | Image.Image) -> np.ndarray:
         """Apply the preprocessing profile recorded for this HTR model."""
@@ -371,16 +359,6 @@ class ArabicHTREngine:
             self._detector = TextDetector(path=self.detector_path)
         return self._detector
 
-    def _get_ppocr_recognizer(self):
-        rec_path = getattr(self, "ppocr_rec_path", None)
-        dict_path = getattr(self, "ppocr_dict_path", None)
-        if not rec_path or not dict_path or not Path(rec_path).is_file() or not Path(dict_path).is_file():
-            return None
-        if getattr(self, "_ppocr_recognizer", None) is None:
-            from .ppocr_arabic import PPOCRArabicRecognizer
-            self._ppocr_recognizer = PPOCRArabicRecognizer(rec_path=rec_path, dict_path=dict_path)
-        return self._ppocr_recognizer
-
     @staticmethod
     def _load_page(source: str | Path | Image.Image) -> np.ndarray:
         import cv2
@@ -391,28 +369,6 @@ class ArabicHTREngine:
                 image = ImageOps.exif_transpose(opened).convert("RGB")
         rgb = np.asarray(image, dtype=np.uint8)
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-    def _format_ocr_candidate(self, candidate: dict[str, Any], total_start: float) -> dict[str, Any]:
-        lines = candidate.get("lines") or []
-        text = str(candidate.get("text") or "").strip()
-        confidence = float(candidate.get("confidence") or 0.0)
-        method = str(candidate.get("method") or "ppocr_arabic")
-        needs_review = (not lines) or (not text) or confidence < self.review_threshold
-        return {
-            "text": text,
-            "lines": lines,
-            "line_count": len(lines),
-            "confidence": round(confidence, 6),
-            "confidence_percent": round(confidence * 100.0, 2),
-            "needs_review": bool(needs_review),
-            "status": "REQUIRES_REVIEW" if needs_review else "SUCCEEDED",
-            "segmentation_method": method,
-            "model_name": "Madar-Hybrid-ArabicOCR" if method != "dbnet" else getattr(self, "model_name", self.MODEL_NAME),
-            "model_version": self.model_version,
-            "detector_name": "Windows-WinRT-ArabicOCR" if method == "windows_arabic_ocr" else "PP-OCRv4-DBNet",
-            "total_ms": round((time.perf_counter() - total_start) * 1000, 2),
-            "confidence_note": "Hybrid Arabic OCR (Windows WinRT / PP-OCR Arabic ONNX / KHATT Handwriting CTC).",
-        }
 
     def recognize_page(
         self,
@@ -425,39 +381,13 @@ class ArabicHTREngine:
         total_start = time.perf_counter()
         page = self._load_page(source)
 
-        # Hybrid high-accuracy printed/scanned OCR path (active on real Arabic engines, skipped in unit-test fakes)
-        best_ocr: tuple[float, dict[str, Any]] | None = None
-        if use_detector and getattr(self, "script", "") == "arabic" and getattr(self, "ppocr_rec_path", None):
-            from .ppocr_arabic import readability_score, recognize_page_windows_ocr
-
-            win_cand = recognize_page_windows_ocr(page)
-            if win_cand and win_cand.get("text"):
-                win_score = readability_score(win_cand["text"], float(win_cand.get("confidence") or 0.0))
-                best_ocr = (win_score, win_cand)
-                if win_score >= 0.72:
-                    return self._format_ocr_candidate(win_cand, total_start)
-
-            ppocr = self._get_ppocr_recognizer()
-            if ppocr is not None:
-                try:
-                    pp_cand = ppocr.recognize_page(page, detector=self._get_detector(), det_side=1600)
-                    if pp_cand and pp_cand.get("text"):
-                        pp_score = readability_score(pp_cand["text"], float(pp_cand.get("confidence") or 0.0))
-                        if best_ocr is None or pp_score > best_ocr[0]:
-                            best_ocr = (pp_score, pp_cand)
-                        if pp_score >= 0.60:
-                            return self._format_ocr_candidate(pp_cand, total_start)
-                except Exception:
-                    pass
-
         from .reference.page import segment_page
 
         work_page = page
-        if getattr(self, "ppocr_rec_path", None):
-            import cv2
-            gray_check = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY) if page.ndim == 3 else page
-            if float(np.median(gray_check)) < 110.0:
-                work_page = 255 - page
+        import cv2
+        gray_check = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY) if page.ndim == 3 else page
+        if float(np.median(gray_check)) < 110.0:
+            work_page = 255 - page
 
         lines = []
         segmentation_method = "dbnet"
@@ -469,6 +399,16 @@ class ArabicHTREngine:
                 paper=paper,
                 det=self._get_detector(),
             )
+            if len(lines) > 1 and self._has_adjacent_same_row_fragments(lines):
+                merged_lines = segment_page(
+                    work_page,
+                    method="blobs",
+                    rtl=getattr(self, "reading_order_rtl", self.rtl),
+                    paper=paper,
+                )
+                if 0 < len(merged_lines) < len(lines):
+                    lines = merged_lines
+                    segmentation_method = "blobs_row_merge"
         if not lines:
             segmentation_method = "blobs_fallback"
             lines = segment_page(work_page, method="blobs", rtl=getattr(self, "reading_order_rtl", self.rtl), paper=paper)
@@ -505,13 +445,11 @@ class ArabicHTREngine:
         confidences = [item["confidence"] for item in recognized]
         confidence = min(confidences) if confidences else 0.0
 
-        if best_ocr is not None:
-            from .ppocr_arabic import readability_score
-            htr_score = readability_score(full_text, float(np.mean(confidences)) if confidences else 0.0)
-            if best_ocr[0] >= htr_score:
-                return self._format_ocr_candidate(best_ocr[1], total_start)
-
-        needs_review = (not recognized) or any(item["needs_review"] for item in recognized)
+        needs_review = (
+            bool(getattr(self, "always_review", False))
+            or (not recognized)
+            or any(item["needs_review"] for item in recognized)
+        )
         return {
             "text": full_text,
             "lines": recognized,
@@ -525,5 +463,27 @@ class ArabicHTREngine:
             "model_version": self.model_version,
             "detector_name": "PP-OCRv4-DBNet" if segmentation_method == "dbnet" else None,
             "total_ms": round((time.perf_counter() - total_start) * 1000, 2),
-            "confidence_note": "Beam posterior is an uncalibrated hypothesis score, not a validated accuracy probability.",
+            "confidence_note": "KHATT CTC beam score is not a calibrated accuracy probability; review the extracted text.",
         }
+
+    @staticmethod
+    def _has_adjacent_same_row_fragments(lines: list[Any]) -> bool:
+        """Detect DBNet boxes that split one handwritten line into nearby pieces."""
+        boxes = [getattr(line, "box", None) for line in lines]
+        boxes = [box for box in boxes if box is not None and len(box) == 4]
+        for index, first in enumerate(boxes):
+            ax0, ay0, ax1, ay1 = map(float, first)
+            ah = max(1.0, ay1 - ay0)
+            for second in boxes[index + 1:]:
+                bx0, by0, bx1, by1 = map(float, second)
+                bh = max(1.0, by1 - by0)
+                vertical_overlap = min(ay1, by1) - max(ay0, by0)
+                horizontal_gap = max(0.0, max(ax0, bx0) - min(ax1, bx1))
+                same_row = (
+                    vertical_overlap / min(ah, bh) >= 0.60
+                    and abs((ay0 + ay1) / 2 - (by0 + by1) / 2) <= 0.35 * min(ah, bh)
+                )
+                nearby = horizontal_gap <= 0.25 * max(ah, bh)
+                if same_row and nearby:
+                    return True
+        return False

@@ -6,4 +6,4 @@ The upstream model card reports 6.09% character error rate on KHATT. That is the
 
 The model runs locally through the application's existing ONNX Runtime dependency. It does not send student images to an OCR service. Since decoder confidence is not calibrated and the Madar evaluation set is too small, this model currently routes every result to manual review. This avoids treating an uncalibrated high score as proof that a line is correct. Automatic acceptance should only be enabled after calibration on a representative, user-confirmed Madar handwriting set.
 
-The previous ar.onnx and ar.json remain in this directory and are used as a compatibility fallback if the new ONNX model file is absent.
+The application uses this handwriting recognizer as its only text-recognition model. PP-OCRv4-DBNet remains bundled only as a line detector; the print-oriented recognizer and smaller legacy CTC fallback are not part of the production extraction path.
