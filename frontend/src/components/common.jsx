@@ -61,16 +61,18 @@ export function Status({ value }) {
   const raw = String(value || '—')
   const tone = raw.includes('FINAL') || raw === 'FINALLY_APPROVED' || raw === 'SUCCEEDED' || raw === 'VALID'
     ? 'success'
-    : raw.includes('PENDING') || raw.includes('REVIEW') || raw === 'REQUIRES_REVIEW'
-      ? 'warning'
-      : raw === 'FAILED' || raw === 'INVALID'
-        ? 'danger'
-        : 'neutral'
+    : raw === 'REVIEWED' || raw === 'TEACHER_REVIEWED' || raw === 'PROCESSED'
+      ? 'info'
+      : raw.includes('PENDING') || raw.includes('REVIEW') || raw === 'REQUIRES_REVIEW'
+        ? 'warning'
+        : raw === 'FAILED' || raw === 'INVALID'
+          ? 'danger'
+          : 'neutral'
   const labels = {
     NOT_PROCESSED: 'لم تبدأ المعالجة',
-    PROCESSED: 'تمت المعالجة',
+    PROCESSED: 'تم التصحيح الآلي',
     PENDING_REVIEW: 'بانتظار المراجعة',
-    REVIEWED: 'تمت المراجعة',
+    REVIEWED: 'تمت مراجعة المعلم',
     FINALLY_APPROVED: 'معتمد نهائياً',
     SUCCEEDED: 'ناجح',
     REQUIRES_REVIEW: 'يتطلب مراجعة',
@@ -79,8 +81,8 @@ export function Status({ value }) {
     LOW_QUALITY: 'جودة منخفضة',
     INVALID: 'غير صالحة',
     NO_ANSWER_SHEET: 'لا توجد ورقة',
-    FINAL: 'نتيجة نهائية',
-    FINAL_APPROVED: 'اعتماد نهائي',
+    FINAL: 'معتمد نهائياً',
+    FINAL_APPROVED: 'معتمد نهائياً',
     TEACHER_REVIEWED: 'راجعها المعلم',
   }
   return <span className={`status status-${tone}`}>{labels[raw] || raw.replaceAll('_', ' ')}</span>

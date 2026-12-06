@@ -1132,7 +1132,7 @@ class AcademicService:
                 raise AcademicValidationError("Adjusted score exceeds question maximum marks")
             conn.execute(
                 """UPDATE QuestionAnswers SET AdjustedScore=?, ReviewedByUserId=?, TeacherJustification=?,
-                   TeacherNotes=?, NeedsGradingReview=0, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=?""",
+                   TeacherNotes=?, NeedsGradingReview=0, NeedsOcrReview=0, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=?""",
                 (score, teacher_user_id, justification, notes, answer_id),
             )
             _audit(conn, teacher_user_id, "QuestionAnswers", answer_id, "TEACHER_SCORE_ADJUSTED", old_value={"adjusted_score": answer["AdjustedScore"]}, new_value={"adjusted_score": score, "justification": justification, "notes": notes})
@@ -1166,30 +1166,39 @@ class AcademicService:
             if sheet["ProcessingStatus"] == "FINALLY_APPROVED":
                 raise AcademicConflictError("Final-approved answer sheet cannot be adjusted")
             rows = conn.execute(
-                """SELECT QA.AnswerId, QA.SuggestedScore, QA.AdjustedScore, QA.IsApproved, Q.MaxMarks
+                """SELECT QA.AnswerId, QA.SuggestedScore, QA.AdjustedScore, QA.IsApproved, Q.MaxMarks, Q.QuestionNumber
                    FROM QuestionAnswers QA JOIN Questions Q ON Q.QuestionId=QA.QuestionId
-                   WHERE QA.AnswerSheetId=? AND QA.IsApproved=0""",
+                   WHERE QA.AnswerSheetId=? AND QA.IsApproved=0
+                   ORDER BY Q.QuestionNumber""",
                 (answer_sheet_id,),
             ).fetchall()
             reviewed_count = 0
             skipped_count = 0
+            skipped_questions: list[int] = []
             for row in rows:
                 target_score = row["AdjustedScore"] if row["AdjustedScore"] is not None else row["SuggestedScore"]
                 if target_score is None:
                     skipped_count += 1
+                    skipped_questions.append(int(row["QuestionNumber"]))
                     continue
                 clamped = max(0.0, min(float(row["MaxMarks"]), float(target_score)))
                 conn.execute(
                     """UPDATE QuestionAnswers SET AdjustedScore=?, ReviewedByUserId=?, TeacherJustification=?,
-                       TeacherNotes=?, NeedsGradingReview=0, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=?""",
+                       TeacherNotes=?, NeedsGradingReview=0, NeedsOcrReview=0, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=?""",
                     (clamped, teacher_user_id, justification, notes, int(row["AnswerId"])),
                 )
                 reviewed_count += 1
             if reviewed_count == 0:
                 raise AcademicValidationError("لا توجد درجات مقترحة جاهزة للتأكيد؛ شغّل التصحيح الآلي أولاً.")
-            _audit(conn, teacher_user_id, "AnswerSheets", answer_sheet_id, "TEACHER_SHEET_REVIEWED", new_value={"reviewed_count": reviewed_count, "skipped_count": skipped_count}, details=justification)
+            _audit(conn, teacher_user_id, "AnswerSheets", answer_sheet_id, "TEACHER_SHEET_REVIEWED", new_value={"reviewed_count": reviewed_count, "skipped_count": skipped_count, "skipped_questions": skipped_questions}, details=justification)
             status = self._refresh_sheet_review_status(conn, answer_sheet_id)
-        return {"answer_sheet_id": answer_sheet_id, "reviewed_count": reviewed_count, "skipped_count": skipped_count, "answer_sheet_status": status}
+        return {
+            "answer_sheet_id": answer_sheet_id,
+            "reviewed_count": reviewed_count,
+            "skipped_count": skipped_count,
+            "skipped_question_numbers": skipped_questions,
+            "answer_sheet_status": status,
+        }
 
     @staticmethod
     def _refresh_sheet_review_status(conn: sqlite3.Connection, answer_sheet_id: int) -> str:
@@ -1242,6 +1251,7 @@ class AcademicService:
                 raise AcademicValidationError("Approved score must be within the question mark range")
             conn.execute(
                 """UPDATE QuestionAnswers SET ApprovedScore=?, IsApproved=1, ApprovedByUserId=?,
+                   NeedsGradingReview=0, NeedsOcrReview=0,
                    ApprovedAt=CURRENT_TIMESTAMP, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=? AND IsApproved=0""",
                 (float(score), admin_user_id, answer_id),
             )
@@ -1268,9 +1278,6 @@ class AcademicService:
             pending_teacher_review = 0
             ungraded_count = 0
             for row in rows:
-                if int(row["NeedsGradingReview"] or 0) and row["AdjustedScore"] is None:
-                    pending_teacher_review += 1
-                    continue
                 score = row["AdjustedScore"] if row["AdjustedScore"] is not None else row["SuggestedScore"]
                 if score is None:
                     ungraded_count += 1
@@ -1278,6 +1285,7 @@ class AcademicService:
                 final_val = max(0.0, min(float(row["MaxMarks"]), float(score)))
                 conn.execute(
                     """UPDATE QuestionAnswers SET ApprovedScore=?, IsApproved=1, ApprovedByUserId=?,
+                       NeedsGradingReview=0, NeedsOcrReview=0,
                        ApprovedAt=CURRENT_TIMESTAMP, UpdatedAt=CURRENT_TIMESTAMP WHERE AnswerId=? AND IsApproved=0""",
                     (final_val, admin_user_id, int(row["AnswerId"])),
                 )

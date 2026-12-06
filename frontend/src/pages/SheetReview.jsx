@@ -229,7 +229,7 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
     if (objective) body.selected_choice_id = isEmpty || !choiceId ? null : Number(choiceId)
     else body.edited_text = isEmpty ? null : text
     await api(`/academic/answers/${answer.AnswerId}/response`, { method: 'PATCH', body })
-  }, '✓ تم حفظ إجابة الطالب بنجاح.')
+  }, '✓ تم حفظ الإجابة. اضغط «⚡ تصحيح الإجابة» لإعادة احتساب الدرجة.')
 
   const recognize = () => run('ocr', async () => {
     if (!regions.length) throw new Error('اربط صفحة أو منطقة الإجابة أولاً قبل تشغيل التعرف على الكتابة.')
@@ -291,9 +291,21 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
   }
 
   const modelRef = modelKeySummary(answer, question)
+  const teacherReviewed = !approved && answer.AdjustedScore !== null && answer.AdjustedScore !== undefined
+  const cardStatus = approved
+    ? 'FINAL_APPROVED'
+    : teacherReviewed
+      ? 'TEACHER_REVIEWED'
+      : answer.NeedsOcrReview
+        ? 'REQUIRES_REVIEW'
+        : answer.NeedsGradingReview
+          ? 'PENDING_REVIEW'
+          : (answer.SuggestedScore !== null && answer.SuggestedScore !== undefined)
+            ? 'PROCESSED'
+            : 'NOT_PROCESSED'
 
   return (
-    <article className={`answer-card ${approved ? 'answer-approved' : ''}`}>
+    <article className={`answer-card ${approved ? 'answer-approved' : teacherReviewed ? 'answer-reviewed' : ''}`}>
       <div className="answer-card-head">
         <div>
           <div className="answer-kicker">السؤال {answer.QuestionNumber} · {answer.QuestionType.replaceAll('_', ' ')}</div>
@@ -301,7 +313,7 @@ function AnswerCard({ answer, question, pages, user, notify, refresh }) {
           <small>الدرجة القصوى: {formatNumber(answer.MaxMarks)}</small>
         </div>
         <div className="answer-head-status">
-          {approved ? <Status value="FINAL_APPROVED" /> : answer.NeedsOcrReview ? <Status value="REQUIRES_REVIEW" /> : <Status value={answer.NeedsGradingReview ? 'PENDING_REVIEW' : 'NOT_PROCESSED'} />}
+          <Status value={cardStatus} />
           <span className="answer-id">#{answer.AnswerId}</span>
         </div>
       </div>
@@ -456,6 +468,10 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
   useEffect(() => { refresh() }, [refresh])
 
   const approvedCount = useMemo(() => answers.filter((answer) => Boolean(answer.IsApproved)).length, [answers])
+  const reviewedCount = useMemo(
+    () => answers.filter((answer) => Boolean(answer.IsApproved) || (answer.AdjustedScore !== null && answer.AdjustedScore !== undefined)).length,
+    [answers],
+  )
   const provisionalTotal = useMemo(
     () => answers.reduce((sum, ans) => sum + Number(ans.ApprovedScore ?? ans.AdjustedScore ?? ans.SuggestedScore ?? 0), 0),
     [answers],
@@ -465,6 +481,7 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
     [answers],
   )
   const allApproved = answers.length > 0 && approvedCount === answers.length
+  const allTeacherReviewed = answers.length > 0 && reviewedCount === answers.length
 
   const gradeWholeSheet = async () => {
     setBatchBusy('grade'); setError('')
@@ -481,11 +498,27 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
     if (!justification || justification.trim().length < 3) return
     setBatchBusy('review'); setError('')
     try {
+      const hasUngraded = answers.some((a) => !a.IsApproved && a.AdjustedScore == null && a.SuggestedScore == null)
+      if (hasUngraded) {
+        try {
+          await api(`/grading/answer-sheets/${sheetId}/grade`, { method: 'POST' })
+        } catch {
+          // Proceed to confirm whatever answers have scores and report skipped questions clearly
+        }
+      }
       const res = await api(`/academic/answer-sheets/${sheetId}/teacher-review-all`, {
         method: 'POST',
         body: { teacher_justification: justification.trim() },
       })
-      notify(`تم تأكيد مراجعة ${res.reviewed_count} إجابة بنجاح وهي جاهزة الآن للاعتماد الإداري.`, 'success')
+      if (res.skipped_count > 0) {
+        const skippedList = (res.skipped_question_numbers || []).map((n) => `س${n}`).join('، ')
+        notify(
+          `تم تأكيد ${res.reviewed_count} سؤال، وتبقّى ${res.skipped_count} سؤال بدون درجة (${skippedList || '—'}). أدخل درجتها أو شغّل التصحيح ثم أعد التأكيد.`,
+          'warning',
+        )
+      } else {
+        notify(`✓ تمت مراجعة وتأكيد جميع درجات الورقة (${res.reviewed_count} سؤال) وانتقلت إلى حالة «تمت مراجعة المعلم».`, 'success')
+      }
       await refresh()
     } catch (err) { setError(err.message) }
     finally { setBatchBusy('') }
@@ -496,13 +529,23 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
     if (!note || note.trim().length < 3) return
     setBatchBusy('approve'); setError('')
     try {
+      const hasUngraded = answers.some((a) => !a.IsApproved && a.AdjustedScore == null && a.SuggestedScore == null)
+      if (hasUngraded) {
+        try {
+          await api(`/grading/answer-sheets/${sheetId}/grade`, { method: 'POST' })
+        } catch {
+          // Continue and report any ungraded questions
+        }
+      }
       const res = await api(`/academic/answer-sheets/${sheetId}/approve-all`, {
         method: 'POST',
         body: { approval_note: note.trim() },
       })
       notify(
-        `تم اعتماد ${res.approved_count} درجة نهائياً${res.pending_teacher_review ? ` (${res.pending_teacher_review} بانتظار مراجعة المعلم)` : ''}.`,
-        res.approved_count > 0 ? 'success' : 'warning',
+        res.ungraded_count
+          ? `تم اعتماد ${res.approved_count} سؤال نهائياً (تبقّى ${res.ungraded_count} سؤال بدون درجة).`
+          : `✓ تم اعتماد الورقة بالكامل نهائياً (${res.approved_count} سؤال) وانتقلت إلى «معتمد نهائياً».`,
+        res.approved_count > 0 && !res.ungraded_count ? 'success' : 'warning',
       )
       await refresh()
     } catch (err) { setError(err.message) }
@@ -523,6 +566,12 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
         </div>
       </div>
 
+      {allTeacherReviewed && !allApproved && user.role_name === 'Teacher' && (
+        <Alert tone="success">
+          ✓ تمت مراجعة وتأكيد جميع أسئلة هذه الورقة ({reviewedCount}/{answers.length}) وانتقلت إلى حالة «تمت مراجعة المعلم». للاعتماد الإداري النهائي وإدراج الدرجة في التقارير، يُسجَّل الدخول بحساب «مسؤول النظام».
+        </Alert>
+      )}
+
       {!allApproved && user.role_name !== 'Reviewer' && (
         <div className="grading-banner">
           <div>
@@ -534,8 +583,8 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
               {batchBusy === 'grade' ? 'جارٍ التصحيح...' : '⚡ تصحيح الورقة بالكامل'}
             </Button>
             {user.role_name === 'Teacher' && (
-              <Button variant="secondary" onClick={teacherConfirmAll} disabled={batchBusy !== '' || !answers.length}>
-                {batchBusy === 'review' ? 'جارٍ الحفظ...' : '✓ تأكيد مراجعة جميع الدرجات'}
+              <Button variant={allTeacherReviewed ? 'ghost' : 'secondary'} onClick={teacherConfirmAll} disabled={batchBusy !== '' || !answers.length}>
+                {batchBusy === 'review' ? 'جارٍ الحفظ...' : allTeacherReviewed ? '✓ أُكّدت المراجعة (إعادة تأكيد)' : '✓ تأكيد مراجعة جميع الدرجات'}
               </Button>
             )}
             {user.role_name === 'Admin' && (
@@ -550,9 +599,9 @@ export default function SheetReview({ sheetId, user, onBack, notify }) {
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
       <div className="stats-grid stats-grid-compact">
         <div className="mini-stat"><span>الصفحات</span><strong>{pages.length}</strong></div>
-        <div className="mini-stat"><span>عدد الأسئلة</span><strong>{answers.length}</strong></div>
+        <div className="mini-stat"><span>راجعها المعلم</span><strong className="text-info">{reviewedCount} / {answers.length}</strong></div>
         <div className="mini-stat"><span>مجموع الدرجات الحالي</span><strong>{formatNumber(provisionalTotal)} / {formatNumber(maxTotal)}</strong></div>
-        <div className="mini-stat"><span>المعتمدة نهائياً</span><strong>{approvedCount} / {answers.length}</strong></div>
+        <div className="mini-stat"><span>المعتمدة نهائياً</span><strong className="text-success">{approvedCount} / {answers.length}</strong></div>
       </div>
 
       {pages.length > 0 && (

@@ -639,11 +639,15 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
   const pendingEnrollments = enrollments.filter((item) => !sheetByEnrollment.has(Number(item.ExamStudentId)))
   const canAutoGrade = (exam?.QuestionCount || 0) > 0 || (exam?.DocumentCount || 0) > 0
 
+  const pendingSheetsCount = sheets.filter((s) => s.ProcessingStatus === 'PENDING_REVIEW' || s.ProcessingStatus === 'NOT_PROCESSED').length
+  const reviewedSheetsCount = sheets.filter((s) => s.ProcessingStatus === 'REVIEWED').length
+  const approvedSheetsCount = sheets.filter((s) => s.ProcessingStatus === 'FINALLY_APPROVED').length
+
   const visibleSheets = sheets.filter((sheet) => {
     const matchesQuery = !sheetSearch.trim() || `${sheet.FullName} ${sheet.AcademicId}`.toLowerCase().includes(sheetSearch.toLowerCase())
     if (!matchesQuery) return false
-    if (sheetFilter === 'graded') return (sheet.GradedCount || 0) > 0 && sheet.ProcessingStatus !== 'FINALLY_APPROVED'
     if (sheetFilter === 'pending') return sheet.ProcessingStatus === 'PENDING_REVIEW' || sheet.ProcessingStatus === 'NOT_PROCESSED'
+    if (sheetFilter === 'reviewed') return sheet.ProcessingStatus === 'REVIEWED'
     if (sheetFilter === 'approved') return sheet.ProcessingStatus === 'FINALLY_APPROVED'
     return true
   })
@@ -688,9 +692,9 @@ function SheetsTab({ examId, exam, user, notify, onOpenSheet, onChanged }) {
             <div className="filter-pills">
               {[
                 ['all', `الكل (${sheets.length})`],
-                ['graded', 'مصححة'],
-                ['pending', 'بانتظار المراجعة'],
-                ['approved', 'معتمدة'],
+                ['pending', `بانتظار المراجعة (${pendingSheetsCount})`],
+                ['reviewed', `تمت المراجعة (${reviewedSheetsCount})`],
+                ['approved', `معتمدة نهائياً (${approvedSheetsCount})`],
               ].map(([key, label]) => (
                 <button key={key} type="button" className={`filter-pill ${sheetFilter === key ? 'active' : ''}`} onClick={() => setSheetFilter(key)}>{label}</button>
               ))}
@@ -1320,12 +1324,16 @@ function ResultsTab({ examId, user, notify, onOpenSheet }) {
   if (loading) return <Loading />
   const items = data?.items || []
   const approvedTotal = items.filter((item) => item.final_score !== null).length
-  const pendingTotal = items.length - approvedTotal
+  const reviewedTotal = items.filter((item) => item.final_score === null && item.ProcessingStatus === 'REVIEWED').length
+  const pendingTotal = items.filter((item) => item.final_score === null && item.AnswerSheetId !== null && item.ProcessingStatus !== 'REVIEWED').length
+  const missingTotal = items.filter((item) => item.AnswerSheetId === null).length
+  const unapprovedTotal = items.length - approvedTotal
   const filteredItems = items.filter((item) => {
     const matchesSearch = !search.trim() || `${item.FullName} ${item.AcademicId}`.toLowerCase().includes(search.toLowerCase())
     if (!matchesSearch) return false
     if (statusFilter === 'final') return item.final_score !== null
-    if (statusFilter === 'pending') return item.final_score === null && item.AnswerSheetId !== null
+    if (statusFilter === 'reviewed') return item.final_score === null && item.ProcessingStatus === 'REVIEWED'
+    if (statusFilter === 'pending') return item.final_score === null && item.AnswerSheetId !== null && item.ProcessingStatus !== 'REVIEWED'
     if (statusFilter === 'missing') return item.AnswerSheetId === null
     return true
   })
@@ -1333,20 +1341,25 @@ function ResultsTab({ examId, user, notify, onOpenSheet }) {
   return (
     <div className="page-stack compact-stack">
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
+      {user?.role_name === 'Teacher' && reviewedTotal > 0 && (
+        <Alert tone="info">
+          توجد {formatNumber(reviewedTotal)} ورقة في حالة «تمت مراجعة المعلم» — لتحويلها إلى «معتمد نهائياً» في التقارير، يُسجَّل الدخول بحساب مسؤول النظام (Admin) والضغط على «✓ اعتماد النتائج الجاهزة».
+        </Alert>
+      )}
       <div className="stats-grid stats-grid-five">
         <div className="mini-stat"><span>الطلاب المسجلون</span><strong>{formatNumber(data?.enrolled_count)}</strong></div>
         <div className="mini-stat"><span>معتمد نهائياً</span><strong className="text-success">{formatNumber(approvedTotal)}</strong></div>
-        <div className="mini-stat"><span>بانتظار الاعتماد</span><strong>{formatNumber(pendingTotal)}</strong></div>
+        <div className="mini-stat"><span>تمت مراجعة المعلم</span><strong className="text-info">{formatNumber(reviewedTotal)}</strong></div>
         <div className="mini-stat"><span>متوسط المعتمد</span><strong>{analytics?.summary?.average_final_percent == null ? '—' : `${formatNumber(analytics.summary.average_final_percent)}%`}</strong></div>
         <div className="mini-stat"><span>نسبة النجاح</span><strong>{analytics?.summary?.pass_rate_percent == null ? '—' : `${formatNumber(analytics.summary.pass_rate_percent)}%`}</strong></div>
       </div>
 
       <Card
         title="كشف درجات الاختبار"
-        subtitle="الدرجة المصححة تظهر فوراً بعد التصحيح، وتُعتمد النهائية بواسطة المسؤول."
+        subtitle="الدرجة المصححة تظهر فوراً بعد التصحيح، وتنتقل إلى «تمت مراجعة المعلم» بعد تأكيدك، ثم «معتمد نهائياً» بعد اعتماد المسؤول."
         action={
           <div className="inline-actions">
-            {user?.role_name === 'Admin' && pendingTotal > 0 && (
+            {user?.role_name === 'Admin' && unapprovedTotal > 0 && (
               <Button size="sm" variant="success" disabled={approvingAll} onClick={approveAllReady}>
                 {approvingAll ? 'جارٍ الاعتماد...' : '✓ اعتماد النتائج الجاهزة'}
               </Button>
@@ -1362,9 +1375,10 @@ function ResultsTab({ examId, user, notify, onOpenSheet }) {
             <div className="filter-pills">
               {[
                 ['all', `الكل (${items.length})`],
-                ['final', `معتمد (${approvedTotal})`],
-                ['pending', 'قيد المراجعة'],
-                ['missing', 'بدون ورقة'],
+                ['final', `معتمد نهائياً (${approvedTotal})`],
+                ['reviewed', `راجعه المعلم (${reviewedTotal})`],
+                ['pending', `قيد المراجعة (${pendingTotal})`],
+                ['missing', `بدون ورقة (${missingTotal})`],
               ].map(([key, label]) => (
                 <button key={key} type="button" className={`filter-pill ${statusFilter === key ? 'active' : ''}`} onClick={() => setStatusFilter(key)}>{label}</button>
               ))}
@@ -1402,8 +1416,12 @@ function ResultsTab({ examId, user, notify, onOpenSheet }) {
                   </span>
                 </td>
                 <td>
-                  <strong className={item.final_score !== null ? 'text-success' : 'muted-text'}>
-                    {item.final_score === null ? 'بانتظار الاعتماد' : `${formatNumber(item.final_score)} / ${formatNumber(data.exam.TotalMarks)}`}
+                  <strong className={item.final_score !== null ? 'text-success' : item.ProcessingStatus === 'REVIEWED' ? 'text-info' : 'muted-text'}>
+                    {item.final_score !== null
+                      ? `${formatNumber(item.final_score)} / ${formatNumber(data.exam.TotalMarks)}`
+                      : item.ProcessingStatus === 'REVIEWED'
+                        ? 'بانتظار اعتماد المسؤول'
+                        : 'قيد المراجعة'}
                   </strong>
                 </td>
                 <td><Status value={item.result_status} /></td>
