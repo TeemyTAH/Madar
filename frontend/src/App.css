@@ -589,3 +589,128 @@ td strong { color: #263f52; font-size: 10px; font-weight: 600; }
 @media (max-width: 600px) { .date-select-group { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 
+/* Guided UX polish: stepper tabs, 2-step extraction workspace, filter bars, and report analytics */
+.stepper-tabs { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; }
+.stepper-tabs button {
+  display: inline-flex; align-items: center; gap: 7px; padding: 11px 13px;
+  border-radius: 10px 10px 0 0; transition: .18s ease;
+}
+.stepper-tabs button:hover { background: #f4f9f8; color: var(--navy); }
+.tab-step-dot {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; flex: 0 0 20px;
+  border-radius: 50%; background: #ebf1f5; color: #6a8090; font-size: 10px; font-weight: 700;
+}
+.stepper-tabs button.active .tab-step-dot { background: var(--teal); color: #fff; }
+.tab-step-dot.done { background: #dcf5ef; color: #0a7e71; }
+.stepper-tabs button.active .tab-step-dot.done { background: var(--teal); color: #fff; }
+
+.substep-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 11px 15px; border-radius: 12px; background: #fff; border: 1px solid #e4edf1;
+}
+.substep-item {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 20px;
+  color: #7c909d; font-size: 11px; font-weight: 600; background: #f4f7f9;
+}
+.substep-item > span {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%;
+  background: #dde6ec; color: #546d7e; font-size: 10px; font-weight: 700;
+}
+.substep-active { background: #e8f7f4; color: #0a786e; border: 1px solid #c3e8e1; }
+.substep-active > span { background: var(--teal); color: #fff; }
+.substep-done { background: #eef9f5; color: #0e7a64; }
+.substep-done > span { background: #10b981; color: #fff; }
+.substep-sep { color: #b5c5cf; font-size: 12px; }
+
+.extract-review-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  padding: 15px 18px; border-radius: 13px;
+  background: linear-gradient(110deg, #ffffff 0%, #eff9f7 100%);
+  border: 1px solid #cde9e3;
+}
+.extract-review-meta { display: grid; gap: 4px; }
+.extract-review-meta strong { color: var(--navy); font-size: 14px; }
+.extract-summary-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 4px; }
+.summary-chip {
+  display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 16px;
+  background: #edf4f7; color: #365468; font-size: 10px; font-weight: 600;
+}
+.summary-chip-ok { background: #e3f7f2; color: #0b756a; border: 1px solid #c4eae1; }
+.summary-chip-danger { background: #fdeeee; color: #b43642; border: 1px solid #f5cfd2; }
+
+.filter-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.filter-toolbar .search-field { flex: 1 1 220px; }
+.filter-select {
+  min-width: 170px; max-width: 240px; padding: 8px 11px; border: 1px solid #dde6ec;
+  border-radius: 9px; background: #fff; color: #355266; font-size: 11px;
+}
+.filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.filter-pill {
+  border: 1px solid #e1eaef; background: #f8fbfc; color: #5b7384;
+  border-radius: 20px; padding: 6px 12px; font-size: 10px; font-weight: 600; transition: .16s ease;
+}
+.filter-pill:hover { border-color: #aedcd5; color: var(--navy); background: #f0faf8; }
+.filter-pill.active {
+  border-color: var(--teal); background: #e6f6f3; color: #0a746a;
+  box-shadow: 0 2px 6px rgba(13,148,136,.12);
+}
+
+.segmented-tabs {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px;
+  background: #eef3f6; border: 1px solid #e1eaef; border-radius: 11px;
+}
+.segmented-tabs button {
+  border: 0; background: transparent; color: #677d8c; padding: 8px 14px;
+  border-radius: 8px; font-size: 11px; font-weight: 600; white-space: nowrap; transition: .16s ease;
+}
+.segmented-tabs button:hover { color: var(--navy); }
+.segmented-tabs button.active {
+  background: #fff; color: #0b7d73; box-shadow: 0 2px 8px rgba(16,42,67,.08); font-weight: 700;
+}
+
+.stats-grid-five { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.score-badge {
+  display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 16px;
+  background: #f1f6f9; color: #3d5a6d; font-size: 10px; font-weight: 700; white-space: nowrap;
+}
+.score-badge-ready { background: #e5f7f3; color: #0a796e; border: 1px solid #c8ebe3; }
+.muted-text { color: #8c9da8; font-size: 10px; }
+
+.exam-status-chip {
+  display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 14px;
+  font-size: 10px; font-weight: 700; white-space: nowrap;
+}
+.exam-status-ready { background: #e6f7f3; color: #0b796e; border: 1px solid #c9ebe3; }
+.exam-status-warn { background: #fff6e5; color: #9a6917; border: 1px solid #f4e1b9; }
+.exam-status-danger { background: #fdeeee; color: #b43642; border: 1px solid #f5cfd2; }
+.exam-status-muted { background: #f0f4f7; color: #6e8391; border: 1px solid #e0e8ed; }
+
+.modal-section-title {
+  font-size: 11px; font-weight: 700; color: var(--navy);
+  padding: 6px 0 4px; border-bottom: 1px solid #eaf0f4; margin-top: 2px;
+}
+
+.report-exam-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+}
+.dist-bars { display: grid; gap: 10px; }
+.dist-row { display: grid; grid-template-columns: 88px minmax(0, 1fr) 76px; align-items: center; gap: 10px; }
+.dist-label { color: #4b6578; font-size: 10px; font-weight: 600; direction: ltr; text-align: right; }
+.dist-track { height: 10px; border-radius: 999px; background: #edf3f6; overflow: hidden; }
+.dist-track i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #0d9488, #22b8a8); transition: width .3s ease; }
+.dist-val { color: #244357; font-size: 10px; text-align: left; white-space: nowrap; }
+.question-text-cell { max-width: 320px; line-height: 1.65; color: #2d495d; }
+
+@media (max-width: 1050px) {
+  .stats-grid-five { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 680px) {
+  .stats-grid-five { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .segmented-tabs { width: 100%; }
+  .segmented-tabs button { flex: 1; text-align: center; padding-inline: 8px; }
+  .filter-select { max-width: none; width: 100%; }
+  .dist-row { grid-template-columns: 74px minmax(0, 1fr) 68px; }
+}

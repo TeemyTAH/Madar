@@ -1,16 +1,25 @@
 import { formatDate, formatNumber } from '../lib/format'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
 import { Alert, Button, Card, DateSelect, Empty, Field, Loading, Modal, PageTitle } from '../components/common'
 
 const emptyExam = { title: '', subject_name: '', course_id: '', exam_date: '', total_marks: '100' }
 
+function getExamReadiness(exam) {
+  const hasQuestions = (exam.QuestionCount || 0) > 0
+  const hasStudents = (exam.EnrolledCount || 0) > 0
+  if (hasQuestions && hasStudents) return { key: 'ready', label: 'جاهز للتصحيح', tone: 'ready' }
+  if (!hasQuestions) return { key: 'needs_questions', label: 'يحتاج أسئلة', tone: 'warn' }
+  return { key: 'needs_students', label: 'يحتاج طلاباً', tone: 'muted' }
+}
+
 export default function Exams({ user, onOpenExam, notify }) {
   const [items, setItems] = useState([])
   const [courses, setCourses] = useState([])
-  const [total, setTotal] = useState(0)
   const [search, setSearch] = useState('')
   const [query, setQuery] = useState('')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [courseFilter, setCourseFilter] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [modalOpen, setModalOpen] = useState(false)
@@ -30,13 +39,37 @@ export default function Exams({ user, onOpenExam, notify }) {
     setLoading(true); setError('')
     try {
       const result = await api(`/academic/exams?limit=100&search=${encodeURIComponent(query)}`)
-      setItems(result.items || []); setTotal(result.total || 0)
+      setItems(result.items || [])
     } catch (err) { setError(err.message) }
     finally { setLoading(false) }
   }, [query])
 
   useEffect(() => { load() }, [load])
   useEffect(() => { api('/academic/courses?limit=500').then((result) => setCourses(result.items || [])).catch(() => setCourses([])) }, [])
+
+  const counts = useMemo(() => {
+    let ready = 0
+    let needsQuestions = 0
+    let needsStudents = 0
+    for (const exam of items) {
+      const state = getExamReadiness(exam).key
+      if (state === 'ready') ready += 1
+      else if (state === 'needs_questions') needsQuestions += 1
+      else needsStudents += 1
+    }
+    return { all: items.length, ready, needsQuestions, needsStudents }
+  }, [items])
+
+  const visibleItems = useMemo(() => items.filter((exam) => {
+    if (courseFilter && String(exam.CourseId || '') !== courseFilter) return false
+    const readiness = getExamReadiness(exam).key
+    if (statusFilter !== 'all' && readiness !== statusFilter) return false
+    if (search.trim() && search.trim() !== query.trim()) {
+      const hay = `${exam.Title} ${exam.SubjectName} ${exam.CourseName || ''}`.toLowerCase()
+      if (!hay.includes(search.trim().toLowerCase())) return false
+    }
+    return true
+  }), [items, courseFilter, statusFilter, search, query])
 
   const create = async (event) => {
     event.preventDefault(); setSaving(true); setError('')
@@ -87,43 +120,90 @@ export default function Exams({ user, onOpenExam, notify }) {
 
   return (
     <div className="page-stack">
-      <PageTitle eyebrow="الإدارة الأكاديمية" title="الاختبارات" subtitle="إنشاء الاختبارات، رفع ورقة الاختبار ونموذج الإجابة، ربط الطلاب، والتصحيح الآلي."
-        actions={user?.role_name !== 'Reviewer' ? <Button onClick={() => { setForm(emptyExam); setExamFiles([]); setModelFiles([]); setModalOpen(true) }}>＋ إنشاء اختبار</Button> : null} />
+      <PageTitle
+        eyebrow="الإدارة الأكاديمية"
+        title="الاختبارات"
+        subtitle="إدارة الاختبارات، متابعة جاهزية الأسئلة والطلاب، وفتح مساحة التصحيح لكل اختبار."
+        actions={user?.role_name !== 'Reviewer' ? (
+          <Button onClick={() => { setForm(emptyExam); setExamFiles([]); setModelFiles([]); setModalOpen(true) }}>＋ إنشاء اختبار</Button>
+        ) : null}
+      />
       {error && <Alert tone="danger" onClose={() => setError('')}>{error}</Alert>}
+
       <Card>
-        <div className="toolbar">
-          <div className="search-field"><span>⌕</span><input value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && setQuery(search)} placeholder="ابحث باسم الاختبار أو المادة..." /></div>
-          <Button variant="secondary" onClick={() => setQuery(search)}>بحث</Button>
-          <span className="toolbar-count">{total} اختبار</span>
-        </div>
-        {loading ? <Loading /> : items.length ? (
-          <div className="exam-grid">
-            {items.map((exam) => (
-              <button className="exam-card" key={exam.ExamId} onClick={() => onOpenExam(exam.ExamId)}>
-                <div className="exam-card-top"><span className="exam-symbol">▤</span><span className="id-chip">#{exam.ExamId}</span></div>
-                <h3>{exam.Title}</h3>
-                <p>{exam.CourseName || exam.SubjectName}{user?.role_name !== 'Teacher' && exam.CreatedByFullName ? ` · ${exam.CreatedByFullName}` : ''}</p>
-                <div className="exam-card-meta">
-                  <span>◷ {formatDate(exam.ExamDate)}</span>
-                  <span>الدرجة: {formatNumber(exam.TotalMarks)}</span>
-                </div>
-                <div className="exam-card-footer">
-                  <span>{formatNumber(exam.QuestionCount)} أسئلة</span>
-                  <span>{formatNumber(exam.EnrolledCount)} طلاب</span>
-                  <span>{formatNumber(exam.SheetCount || 0)} أوراق</span>
-                  <b>فتح التفاصيل ←</b>
-                </div>
+        <div className="filter-toolbar">
+          <div className="search-field">
+            <span>⌕</span>
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && setQuery(search)}
+              placeholder="ابحث باسم الاختبار أو المادة..."
+            />
+          </div>
+          {courses.length > 0 && (
+            <select className="filter-select" value={courseFilter} onChange={(e) => setCourseFilter(e.target.value)}>
+              <option value="">كل المقررات</option>
+              {courses.map((course) => (
+                <option key={course.CourseId} value={course.CourseId}>{course.CourseCode} — {course.CourseName}</option>
+              ))}
+            </select>
+          )}
+          <div className="filter-pills">
+            {[
+              ['all', `الكل (${counts.all})`],
+              ['ready', `جاهز للتصحيح (${counts.ready})`],
+              ['needs_questions', `يحتاج أسئلة (${counts.needsQuestions})`],
+              ['needs_students', `يحتاج طلاباً (${counts.needsStudents})`],
+            ].map(([id, label]) => (
+              <button key={id} type="button" className={`filter-pill ${statusFilter === id ? 'active' : ''}`} onClick={() => setStatusFilter(id)}>
+                {label}
               </button>
             ))}
           </div>
-        ) : <Empty title="لا توجد اختبارات" detail="أنشئ اختبارك الأول ثم ارفع ورقة الاختبار ونموذج الإجابة وسجّل الطلاب فيه." />}
+        </div>
+
+        {loading ? <Loading /> : visibleItems.length ? (
+          <div className="exam-grid">
+            {visibleItems.map((exam) => {
+              const readiness = getExamReadiness(exam)
+              return (
+                <button className="exam-card" key={exam.ExamId} onClick={() => onOpenExam(exam.ExamId)}>
+                  <div className="exam-card-top">
+                    <span className="exam-symbol">▤</span>
+                    <span className={`exam-status-chip exam-status-${readiness.tone}`}>{readiness.label}</span>
+                  </div>
+                  <h3>{exam.Title}</h3>
+                  <p>{exam.CourseName || exam.SubjectName}{user?.role_name !== 'Teacher' && exam.CreatedByFullName ? ` · ${exam.CreatedByFullName}` : ''}</p>
+                  <div className="exam-card-meta">
+                    <span>◷ {formatDate(exam.ExamDate)}</span>
+                    <span>الدرجة: {formatNumber(exam.TotalMarks)}</span>
+                  </div>
+                  <div className="exam-card-footer">
+                    <span>{formatNumber(exam.QuestionCount)} سؤال</span>
+                    <span>{formatNumber(exam.EnrolledCount)} طالب</span>
+                    <span>{formatNumber(exam.SheetCount || 0)} ورقة</span>
+                    <b>فتح ←</b>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        ) : (
+          <Empty
+            title={items.length ? 'لا توجد اختبارات مطابقة للفلتر' : 'لا توجد اختبارات بعد'}
+            detail={items.length ? 'جرّب مسح البحث أو اختيار «الكل» لعرض جميع الاختبارات.' : 'أنشئ اختبارك الأول ثم ارفع ورقة الاختبار ونموذج الإجابة وسجّل الطلاب فيه.'}
+            action={items.length ? <Button variant="secondary" onClick={() => { setSearch(''); setQuery(''); setStatusFilter('all'); setCourseFilter('') }}>عرض الكل</Button> : null}
+          />
+        )}
       </Card>
 
       {modalOpen && (
-        <Modal title="إنشاء اختبار جديد" subtitle="أدخل بيانات الاختبار ويمكنك رفع ورقة الاختبار ونموذج الإجابة مباشرة." onClose={() => setModalOpen(false)}>
+        <Modal title="إنشاء اختبار جديد" subtitle="أدخل البيانات الأساسية، ويمكنك إرفاق ورقة الاختبار ونموذج الإجابة الآن أو لاحقاً." onClose={() => setModalOpen(false)}>
           <form className="form-stack" onSubmit={create}>
-            <Field label="اسم الاختبار"><input required minLength="2" maxLength="200" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="مثال: اختبار نهاية الفصل" /></Field>
-            <Field label="المقرر الدراسي" hint="ربط الاختبار بمقرر يضيف طلاب المقرر تلقائياً إلى قائمة الاختبار.">
+            <div className="modal-section-title">1. البيانات الأساسية</div>
+            <Field label="اسم الاختبار"><input required minLength="2" maxLength="200" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="مثال: اختبار منتصف الفصل" /></Field>
+            <Field label="المقرر الدراسي" hint="ربط الاختبار بمقرر يضيف طلاب المقرر تلقائياً إلى الاختبار.">
               <select value={form.course_id} onChange={(e) => {
                 const course = courses.find((item) => String(item.CourseId) === e.target.value)
                 setForm({ ...form, course_id: e.target.value, subject_name: course?.CourseName || '' })
@@ -137,8 +217,10 @@ export default function Exams({ user, onOpenExam, notify }) {
               <Field label="تاريخ الاختبار"><DateSelect value={form.exam_date} onChange={(val) => setForm({ ...form, exam_date: val })} /></Field>
               <Field label="الدرجة الكلية"><input required type="number" min="0.01" step="any" value={form.total_marks} onChange={(e) => setForm({ ...form, total_marks: e.target.value })} placeholder="مثال: 40 أو 100" /></Field>
             </div>
+
+            <div className="modal-section-title">2. مرفقات الاختبار (اختياري)</div>
             <div className="form-row">
-              <Field label="ورقة الاختبار (اختياري)" hint="PDF, DOCX, TXT أو عدة صور معاً">
+              <Field label="ورقة الاختبار" hint="PDF, DOCX, TXT أو عدة صور">
                 <input type="file" accept=".pdf,.docx,.txt,image/*" multiple onChange={(e) => { appendFiles(setExamFiles, e.target.files); e.target.value = '' }} />
                 {examFiles.length > 0 && (
                   <div className="file-chip-list">
@@ -151,7 +233,7 @@ export default function Exams({ user, onOpenExam, notify }) {
                   </div>
                 )}
               </Field>
-              <Field label="نموذج الإجابة (اختياري)" hint="PDF, DOCX, TXT أو عدة صور معاً">
+              <Field label="نموذج الإجابة" hint="PDF, DOCX, TXT أو عدة صور">
                 <input type="file" accept=".pdf,.docx,.txt,image/*" multiple onChange={(e) => { appendFiles(setModelFiles, e.target.files); e.target.value = '' }} />
                 {modelFiles.length > 0 && (
                   <div className="file-chip-list">
@@ -165,7 +247,10 @@ export default function Exams({ user, onOpenExam, notify }) {
                 )}
               </Field>
             </div>
-            <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>إلغاء</Button><Button type="submit" disabled={saving}>{saving ? 'جارٍ الإنشاء والحفظ...' : 'إنشاء وحفظ الاختبار'}</Button></div>
+            <div className="form-actions">
+              <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>إلغاء</Button>
+              <Button type="submit" disabled={saving}>{saving ? 'جارٍ الإنشاء والحفظ...' : 'إنشاء وحفظ الاختبار'}</Button>
+            </div>
           </form>
         </Modal>
       )}

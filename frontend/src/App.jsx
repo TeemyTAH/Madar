@@ -222,7 +222,7 @@ export default function App() {
           {activePage === 'exams' && <Exams user={user} onOpenExam={openExam} notify={notify} />}
           {activePage === 'exam-workspace' && selectedExamId && <ExamWorkspace examId={selectedExamId} user={user} onBack={() => setActivePage('exams')} notify={notify} />}
           {activePage === 'users' && user.role_name === 'Admin' && <Users user={user} notify={notify} />}
-          {activePage === 'reports' && <Reports user={user} />}
+          {activePage === 'reports' && <Reports user={user} onOpenExam={openExam} />}
           {activePage === 'exam-workspace' && !selectedExamId && <Exams user={user} onOpenExam={openExam} notify={notify} />}
         </div>
         <footer className="app-footer"><span>مَدار · نظام التصحيح الذكي</span><span>Smart Arabic Grader · Role-Isolated Workspace</span></footer>
